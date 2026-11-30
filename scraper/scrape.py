@@ -103,6 +103,11 @@ from display_wizard import (
     DISPLAY_WIZARD_DOMAIN,
 )
 from indigo_displays import INDIGO_DOMAIN, scrape_indigo_page
+from display_pro import (
+    DISPLAY_PRO_DOMAIN,
+    pick_dp_variant,
+    js_url as dp_js_url,
+)
 from visual_displays import (
     VISUAL_DISPLAYS_DOMAIN,
     match_vd_variant,
@@ -491,6 +496,36 @@ async def scrape_product_page(
     # Worker instead of Playwright. We get raw HTML back, parse it with regex
     # equivalents of the standard extractors (no page object available), then
     # return early — Playwright is never launched for these domains.
+    # ── Display Pro: exact Shopify variant price via CF Worker ─────────────────
+    if DISPLAY_PRO_DOMAIN in competitor_domain:
+        proxy = _fetch_via_worker(dp_js_url(url))
+        if proxy["error"]:
+            result["error"]        = f"CF proxy error: {proxy['error']}"
+            result["availability"] = "error"
+            return result
+        try:
+            product = json.loads(proxy["html"] or "{}")
+        except Exception:
+            result["error"]        = "Display Pro: product JSON not readable"
+            result["availability"] = "error"
+            return result
+        dp, err = pick_dp_variant(product, url)
+        result["title"] = str(product.get("title") or "")
+        if dp is None:
+            result["error"]        = err
+            result["availability"] = "unavailable"
+            log.info(f"  ✗ {err} [{url}]")
+            return result
+        result["price"]        = dp.price
+        result["availability"] = "in_stock" if dp.available else "out_of_stock"
+        if dp.title and dp.title.lower() != "default title":
+            result["title"] = f"{result['title']} — {dp.title}"
+        if product.get("featured_image"):
+            img = str(product["featured_image"])
+            result["og_image"] = "https:" + img if img.startswith("//") else img
+        log.debug(f"  DP: £{dp.price} variant {dp.variant_id} ({dp.title}) [{dp.reason}]")
+        return result
+
     if _domain_needs_proxy(competitor_domain):
         log.debug(f"  Routing via CF Worker: {url}")
         proxy = _fetch_via_worker(url)
@@ -531,6 +566,19 @@ async def scrape_product_page(
                 result["availability"] = "in_stock"
             elif av in ("outofstock", "soldout", "discontinued"):
                 result["availability"] = "out_of_stock"
+
+        # VKF Renzel: stock is shown as a delivery time, not a stock message.
+        # "Delivery time 1 - 4 Days" = in stock (UK warehouse, add to basket).
+        # Any lead time in weeks (e.g. "2 - 3 Weeks", "3 - 4 Weeks") = OOS.
+        if "vkf-renzel" in competitor_domain:
+            dt = re.search(
+                r"Delivery\s+time\s*:?\s*(\d+)\s*(?:-|–|to)?\s*(\d+)?\s*(day|week)s?",
+                body_text, re.I,
+            )
+            if dt:
+                hi   = int(dt.group(2) or dt.group(1))
+                days = hi * 7 if dt.group(3).lower() == "week" else hi
+                result["availability"] = "in_stock" if days <= 7 else "out_of_stock"
 
         # 1. JSON-LD price
         price = None
