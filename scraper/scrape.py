@@ -123,7 +123,13 @@ WORKERS           = int(os.getenv("SCRAPER_WORKERS", "5"))
 TIMEOUT_MS        = int(os.getenv("SCRAPER_PAGE_TIMEOUT_MS", "30000"))
 DELAY_MIN         = float(os.getenv("SCRAPER_DELAY_MIN", "3"))
 DELAY_MAX         = float(os.getenv("SCRAPER_DELAY_MAX", "7"))
-COMPETITOR_LIMIT  = int(os.getenv("SCRAPER_COMPETITOR_LIMIT", "23"))
+# 0 = no limit. Was 23 with an unordered query, which silently dropped
+# 6 of the 29 active competitors (incl. Chalkboards UK, Gadsby, Blu Display
+# Systems, which all have confirmed matches) from every scheduled run.
+COMPETITOR_LIMIT  = int(os.getenv("SCRAPER_COMPETITOR_LIMIT", "0"))
+# Indicative pass: after the confirmed scrape, also price 'review' matches
+# and store them in indicative_prices (never price_snapshots / alerts).
+SCRAPE_INDICATIVE = os.getenv("SCRAPE_INDICATIVE", "true").lower() in ("1", "true", "yes")
 IMAGE_REFRESH_DAYS = int(os.getenv("IMAGE_REFRESH_DAYS", "90"))
 
 SNAP_FRAMES_WAREHOUSE_DOMAIN = "snapframeswarehouse.co.uk"
@@ -498,10 +504,33 @@ async def scrape_product_page(
         # Title
         title_m = re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
         result["title"] = re.sub(r"<[^>]+>", "", title_m.group(1)).strip() if title_m else ""
-        # VAT + OOS from body text
-        body_text = re.sub(r"<[^>]+>", " ", html)
+        # VAT + OOS from VISIBLE body text only. Raw HTML includes <script>,
+        # <style>, <noscript> and <template> blocks (e.g. Magento JS translation
+        # strings such as "Out of stock"), which previously made almost every
+        # VKF Renzel / Shopfitting Warehouse page read as out of stock.
+        visible_html = re.sub(
+            r"<(script|style|noscript|template)\b[^>]*>.*?</\1\s*>", " ",
+            html, flags=re.I | re.S,
+        )
+        visible_html = re.sub(r"<!--.*?-->", " ", visible_html, flags=re.S)
+        body_text = re.sub(r"<[^>]+>", " ", visible_html)
         result["vat"]          = detect_vat(body_text)
         result["availability"] = "out_of_stock" if detect_oos(body_text) else "in_stock"
+
+        # Structured availability (JSON-LD / schema.org) beats text matching
+        # when the page provides it.
+        ld_avail = re.search(
+            r'"availability"\s*:\s*"(?:https?://schema\.org/)?([A-Za-z]+)"', html
+        ) or re.search(
+            r'itemprop=["\']availability["\'][^>]*(?:href|content)=["\'](?:https?://schema\.org/)?([A-Za-z]+)',
+            html, re.I,
+        )
+        if ld_avail:
+            av = ld_avail.group(1).lower()
+            if av in ("instock", "limitedavailability", "onlineonly", "instoreonly"):
+                result["availability"] = "in_stock"
+            elif av in ("outofstock", "soldout", "discontinued"):
+                result["availability"] = "out_of_stock"
 
         # 1. JSON-LD price
         price = None
@@ -930,10 +959,17 @@ async def run_scraper(trigger: str = "scheduled"):
         f"({amended_count} amended/awaiting rescrape) | workers={WORKERS}"
     )
 
-    comps = {
-        c["id"]: c for c in
-        sb.table("competitors").select("*").eq("active", True).limit(COMPETITOR_LIMIT).execute().data
-    }
+    comp_query = sb.table("competitors").select("*").eq("active", True).order("id")
+    if COMPETITOR_LIMIT > 0:
+        comp_query = comp_query.limit(COMPETITOR_LIMIT)
+    comps = {c["id"]: c for c in comp_query.execute().data}
+
+    skipped_comp_ids = sorted({r["competitor_id"] for r in matched_rows} - set(comps))
+    if skipped_comp_ids:
+        log.warning(
+            f"  {sum(1 for r in matched_rows if r['competitor_id'] in skipped_comp_ids)} "
+            f"confirmed matches skipped — competitor(s) inactive or over limit: {skipped_comp_ids}"
+        )
 
     matched_sku_ids = list({r["sku_id"] for r in matched_rows})
     skus = {}
@@ -1047,21 +1083,124 @@ async def run_scraper(trigger: str = "scheduled"):
             finally:
                 await asyncio.sleep(random.uniform(DELAY_MIN, DELAY_MAX))
 
+    # ── Indicative pass setup (review-status matches) ──────────────────────────
+    # Only on full scheduled runs — targeted runs (SKU list / competitor ids)
+    # stay confirmed-only so they finish quickly.
+    ind_items = []
+    ind_stats = {"attempted": 0, "priced": 0, "failed": 0}
+    run_indicative = (
+        SCRAPE_INDICATIVE and trigger == "scheduled"
+        and not specific_skus and not specific_comp_ids
+    )
+    if run_indicative:
+        review_rows, page_from = [], 0
+        while True:
+            batch = (
+                sb.table("competitor_matches")
+                .select(
+                    "sku_id, competitor_id, competitor_url, competitor_title, "
+                    "confidence, match_status, updated_at, competitor_image_url"
+                )
+                .eq("match_status", "review")
+                .not_.is_("competitor_url", "null")
+                .order("sku_id").order("competitor_id")
+                .range(page_from, page_from + 999)
+                .execute().data
+            )
+            review_rows.extend(batch)
+            if len(batch) < 1000:
+                break
+            page_from += 1000
+
+        missing = list({r["sku_id"] for r in review_rows} - set(skus))
+        for i in range(0, len(missing), 200):
+            for row in sb.table("skus").select("*").in_("sku_id", missing[i:i+200]).execute().data:
+                skus[row["sku_id"]] = row
+
+        ind_items = [
+            (skus[r["sku_id"]], comps[r["competitor_id"]], r)
+            for r in review_rows
+            if r["sku_id"] in skus and r["competitor_id"] in comps
+            and skus[r["sku_id"]].get("price_ex_vat") is not None
+        ]
+        log.info(f"  {len(ind_items)} indicative (review) items queued after confirmed pass")
+
+    async def process_indicative(sku: dict, comp: dict, match: dict):
+        """Price an UNCONFIRMED match. Writes only to indicative_prices:
+        no price_snapshots row, no alerts, no competitor_matches changes."""
+        async with sem:
+            ind_stats["attempted"] += 1
+            try:
+                # Don't refresh images for unconfirmed matches
+                match = {**match, "competitor_image_url": match.get("competitor_image_url") or "skip",
+                         "updated_at": datetime.now(timezone.utc).isoformat()}
+                snap = await scrape_match(browser, sb, sku, comp, match, run_id)
+                row = {
+                    "sku_id":              snap["sku_id"],
+                    "competitor_id":       snap["competitor_id"],
+                    "run_id":              run_id,
+                    "scraped_at":          snap["scraped_at"],
+                    "match_status":        "review",
+                    "competitor_url":      snap["competitor_url"],
+                    "competitor_price":    snap["competitor_price"],
+                    "competitor_vat":      snap["competitor_vat"],
+                    "availability":        snap["availability"],
+                    "diff_pct":            snap["diff_pct"],
+                    "diff_pct_normalised": snap["diff_pct_normalised"],
+                    "competitor_unit_qty": snap["competitor_unit_qty"],
+                    "confidence":          snap["confidence"],
+                    "error_message":       snap["error_message"],
+                }
+                sb.table("indicative_prices").upsert(
+                    row, on_conflict="sku_id,competitor_id"
+                ).execute()
+                if snap["competitor_price"] is not None:
+                    ind_stats["priced"] += 1
+                else:
+                    ind_stats["failed"] += 1
+            except Exception as e:
+                ind_stats["failed"] += 1
+                log.error(f"Indicative unhandled: {sku['sku_id']} × {comp['domain']}: {e}")
+            finally:
+                await asyncio.sleep(random.uniform(DELAY_MIN, DELAY_MAX))
+
     async with async_playwright() as pw:
         browser = await launch_browser(pw)
         await asyncio.gather(*[process_item(sku, comp, match) for sku, comp, match in work_items])
+
+        # Record the confirmed pass straight away, so the dashboard shows it
+        # even while the (slower) indicative pass is still running.
+        sb.table("sync_runs").update({
+            "skus_attempted": stats["attempted"], "skus_succeeded": stats["succeeded"],
+            "skus_failed": stats["failed"], "oos_flagged": stats["oos"],
+        }).eq("id", run_id).execute()
+
+        if ind_items:
+            log.info(f"Indicative pass: {len(ind_items)} review matches")
+            await asyncio.gather(*[process_indicative(s, c, m) for s, c, m in ind_items])
         await browser.close()
 
-    sb.table("sync_runs").update({
+    update = {
         "status": "complete", "completed_at": datetime.now(timezone.utc).isoformat(),
         "skus_attempted": stats["attempted"], "skus_succeeded": stats["succeeded"],
         "skus_failed": stats["failed"], "oos_flagged": stats["oos"],
-    }).eq("id", run_id).execute()
+    }
+    if run_indicative:
+        update["pairs_attempted"] = ind_stats["attempted"]
+        update["prices_found"]    = ind_stats["priced"]
+        update["notes"] = (
+            f"Confirmed pass: {stats['attempted']} matches. "
+            f"Indicative pass (review matches, stored in indicative_prices only): "
+            f"{ind_stats['attempted']} attempted, {ind_stats['priced']} priced, "
+            f"{ind_stats['failed']} no price."
+        )
+    sb.table("sync_runs").update(update).eq("id", run_id).execute()
 
     log.info(
         f"Run {run_id} complete — attempted={stats['attempted']} "
         f"succeeded={stats['succeeded']} failed={stats['failed']} "
-        f"oos={stats['oos']} amended_promoted={stats['amended_promoted']}"
+        f"oos={stats['oos']} amended_promoted={stats['amended_promoted']} | "
+        f"indicative attempted={ind_stats['attempted']} priced={ind_stats['priced']}"
     )
 
 
