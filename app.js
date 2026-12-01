@@ -3408,7 +3408,7 @@ function ccsCells(r, p) {
   const price = r.price_ex_vat === null || r.price_ex_vat === undefined ? null : Number(r.price_ex_vat);
   const has = p && p.readings >= 2;
   return {
-    lvl: cells.map((c, i) => `<td${two ? ' style="text-align:center"' : ''}>${csdCell(c, rises[i])}</td>`).join(''),
+    lvl: cells.map((c, i) => `<td${two ? ' style="text-align:center"' : ''}>${csdCell(c, rises[i], two ? csdDayTip(p, i) : csdEndTip(p, i))}</td>`).join(''),
     change: change === null ? '—' : `<span style="color:${change < 0 ? 'var(--red)' : change > 0 ? 'var(--grn)' : 'var(--t3)'}">${change > 0 ? '+' : ''}${change.toLocaleString('en-GB')}</span>`,
     sold: has ? p.sold.toLocaleString('en-GB') : '—',
     value: p ? csdValueSold(p) : '—',
@@ -3859,11 +3859,25 @@ function csdValueSold(p) {
 }
 const csdRestockFlag = p => p.restock > 0 ? 'yes' : 'no';
 
-// rise > 0 = likely restock since the previous reading → green (test data keeps its dotted underline)
-const csdCell = (r, rise) => !r ? '—'
-  : rise > 0 ? `<span style="${r.is_test ? 'color:var(--red);' : ''}background:lightgreen;font-weight:600;${r.is_test ? 'text-decoration:underline dotted;' : ''}padding:3px;" title="Likely restock: up ${rise.toLocaleString('en-GB')} since the previous check${r.is_test ? ' · test data' : ''}">${csLevel(r.stock_level)}</span>`
-  : r.is_test ? `<span style="color:var(--red);text-decoration:underline dotted" title="Test data — will be deleted">${r.stock_status === 'out_of_stock' ? 0 : csLevel(r.stock_level)}</span>`
-  : r.stock_status === 'out_of_stock' ? '<span style="color:var(--red)" title="Out of stock">0</span>' : csLevel(r.stock_level);
+// Hover text for a date column cell: "Day 3 · Wed, 25 Nov 2026 · read at 07:49" (or "not checked")
+function csdWhenTip(label, dayIso, r) {
+  const t = r ? new Date(r.scraped_at).toLocaleTimeString('en-GB', { timeZone: 'Europe/London', hour: '2-digit', minute: '2-digit' }) : null;
+  return `${label} · ${csdNice(dayIso)} · ${t ? 'read at ' + t : 'not checked'}`;
+}
+const csdDayTip = (p, i) => csdWhenTip(`Day ${i + 1}`, p.days[i], p.cells[i]);
+const csdEndTip = (p, which) => which === 0 ? csdWhenTip('Start', p.start, p.startRow) : csdWhenTip('End', p.end, p.endRow);
+
+// One date-column cell. rise > 0 = likely restock since the previous reading → green background
+// (test data keeps its red dotted underline). when = hover text with the actual date and time.
+const csdCell = (r, rise, when) => {
+  const w = when ? csEsc(when) : '';
+  const pre = w ? w + ' · ' : '';
+  if (!r) return w ? `<span title="${w}">—</span>` : '—';
+  if (rise > 0) return `<span style="${r.is_test ? 'color:var(--red);' : ''}background:lightgreen;font-weight:600;${r.is_test ? 'text-decoration:underline dotted;' : ''}padding:3px;" title="${pre}Likely restock: up ${rise.toLocaleString('en-GB')} since the previous check${r.is_test ? ' · test data' : ''}">${csLevel(r.stock_level)}</span>`;
+  if (r.is_test) return `<span style="color:var(--red);text-decoration:underline dotted" title="${pre}Test data — will be deleted">${r.stock_status === 'out_of_stock' ? 0 : csLevel(r.stock_level)}</span>`;
+  if (r.stock_status === 'out_of_stock') return `<span style="color:var(--red)" title="${pre}Out of stock">0</span>`;
+  return w ? `<span title="${w}">${csLevel(r.stock_level)}</span>` : csLevel(r.stock_level);
+};
 
 function csdRenderPeriod(preset) {
   const p = csdPeriod();
@@ -3873,9 +3887,9 @@ function csdRenderPeriod(preset) {
   if (!p) { $('csd-period').innerHTML = ''; return; }
   const price = csdData.price;
   const lvlCols = csdMode === 'all'
-    ? p.days.map((d, i) => ({ head: `<span title="${csdNice(d)}">${i + 1}</span>`, cell: csdCell(p.cells[i], p.rises[i]) }))
-    : [{ head: `<span title="${csdNice(p.start)}">Start</span>`, cell: csdCell(p.startRow) },
-       { head: `<span title="${csdNice(p.end)}">End</span>`, cell: csdCell(p.endRow) }];
+    ? p.days.map((d, i) => ({ head: `<span title="${csdNice(d)}">${i + 1}</span>`, cell: csdCell(p.cells[i], p.rises[i], csdDayTip(p, i)) }))
+    : [{ head: `<span title="${csdNice(p.start)}">Start</span>`, cell: csdCell(p.startRow, 0, csdEndTip(p, 0)) },
+       { head: `<span title="${csdNice(p.end)}">End</span>`, cell: csdCell(p.endRow, 0, csdEndTip(p, 1)) }];
   const change = p.startRow && p.endRow ? csdLvl(p.endRow) - csdLvl(p.startRow) : null;
   const tail = [
     ['Change', change === null ? '—' : `<span style="color:${change < 0 ? 'var(--red)' : change > 0 ? 'var(--grn)' : 'var(--t3)'}">${change > 0 ? '+' : ''}${change.toLocaleString('en-GB')}</span>`],
@@ -4119,7 +4133,7 @@ function csmRenderTable() {
     const code = `<a href="#harrison/${encodeURIComponent(d.hsku)}" onclick="event.preventDefault();go('csdetail',{hsku:${csEsc(JSON.stringify(d.hsku))}})">${csEsc(d.hsku)}</a>`;
     const name = `<span title="${csEsc(d.name)}">${csEsc(d.name.length > 42 ? d.name.slice(0, 40) + '…' : d.name)}</span>`;
     return `<tr><td>${code}</td><td>${name}</td><td>${csMoney(d.price)}</td><td>${d.last ? csdStatus(d.last.stock_status) : '—'}</td>
-      ${cells.map((r, i) => `<td${two ? ' style="text-align:center"' : ''}>${csdCell(r, two ? p.rises[i] : 0)}</td>`).join('')}
+      ${cells.map((r, i) => `<td${two ? ' style="text-align:center"' : ''}>${csdCell(r, two ? p.rises[i] : 0, two ? csdDayTip(p, i) : csdEndTip(p, i))}</td>`).join('')}
       <td>${change === null ? '—' : `<span style="color:${change < 0 ? 'var(--red)' : change > 0 ? 'var(--grn)' : 'var(--t3)'}">${change > 0 ? '+' : ''}${change.toLocaleString('en-GB')}</span>`}</td>
       <td>${p.readings >= 2 ? p.sold.toLocaleString('en-GB') : '—'}</td>
       <td>${csdValueSold(p)}</td>
