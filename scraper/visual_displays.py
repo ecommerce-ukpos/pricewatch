@@ -19,24 +19,69 @@ Fail-closed rule (silently wrong data is worse than no data):
   - Multi-variant product and no variant carries our SKU → NO match, no price.
   - Single-variant product → that variant is the only possible one, accepted.
 
+Removed products:
+  A product Visual Displays have dropped returns HTTP 404 for both the page and
+  /products/<handle>.js. Its match is archived (match_status='unavailable') with
+  a dated note, and never priced from the 404 page.
+
+Match notes:
+  Dated, one-per-marker notes on competitor_matches.notes, e.g.
+    [2026-12-07] SKU not on this page: https://visualdisplays.co.uk/products/x
+  add_vd_note() replaces any older note with the same marker;
+  strip_vd_notes() removes them. Match Manager shows the markers as pills.
+
 Public API
 ──────────
   VISUAL_DISPLAYS_DOMAIN
+  NOTE_ARCHIVED, NOTE_BACK, NOTE_NOT_ON_PAGE
   handle_from_url(url)                      -> str
   js_url(url)                               -> str
   variant_url(url, variant_id)              -> str
+  child_code(raw_sku)                       -> str
   match_vd_variant(product, sku_id, url)    -> VDMatch | None
   all_variant_info(product)                 -> list[dict]
+  add_vd_note(notes, marker, detail="")     -> str
+  strip_vd_notes(notes, *markers)           -> str | None
 """
 
 import logging
+import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import urlparse
 
 log = logging.getLogger("pricewatch.visual_displays")
 
 VISUAL_DISPLAYS_DOMAIN = "visualdisplays.co.uk"
+
+# Note markers (exact text — Match Manager looks for these)
+NOTE_ARCHIVED    = "Archived: removed from Visual Displays catalogue"
+NOTE_BACK        = "Back in Visual Displays catalogue"
+NOTE_NOT_ON_PAGE = "SKU not on this page"
+VD_NOTE_MARKERS  = (NOTE_ARCHIVED, NOTE_BACK, NOTE_NOT_ON_PAGE)
+
+_DATE_TAG = r"\[\d{4}-\d{2}-\d{2}\]"
+
+
+def strip_vd_notes(notes: Optional[str], *markers: str) -> Optional[str]:
+    """Remove dated notes carrying any of these markers (all VD markers if none given).
+    Each note runs from its [YYYY-MM-DD] tag to the next tag or end of text."""
+    if not notes:
+        return notes
+    markers = markers or VD_NOTE_MARKERS
+    alt = "|".join(re.escape(m) for m in markers)
+    cleaned = re.sub(rf"\s*{_DATE_TAG}\s*(?:{alt}).*?(?=\s*{_DATE_TAG}|\Z)", "", notes, flags=re.S)
+    cleaned = cleaned.strip()
+    return cleaned or None
+
+
+def add_vd_note(notes: Optional[str], marker: str, detail: str = "") -> str:
+    """Append '[today] marker: detail', replacing any older note with the same marker."""
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    line = f"[{today}] {marker}" + (f": {detail}" if detail else "")
+    kept = strip_vd_notes(notes, marker)
+    return f"{kept}\n{line}" if kept else line
 
 
 @dataclass
@@ -67,10 +112,13 @@ def variant_url(url: str, variant_id) -> str:
     return f"{_base(url)}?variant={variant_id}"
 
 
-def _child_code(raw) -> str:
+def child_code(raw) -> str:
     """Their variant SKUs are sometimes 'PARENT / CHILD' (e.g. 'MAC2 / MAC2A1K');
     our sku_id is the child code, so compare on the part after the last '/'."""
     return str(raw or "").split("/")[-1].strip().upper()
+
+
+_child_code = child_code  # backwards-compatible name
 
 
 def _price_gbp(v: dict) -> Optional[float]:
@@ -82,6 +130,9 @@ def _price_gbp(v: dict) -> Optional[float]:
         return round(float(p) / 100, 2)
     except (TypeError, ValueError):
         return None
+
+
+price_gbp = _price_gbp  # public name
 
 
 def match_vd_variant(product: dict, sku_id: str, url: str) -> Optional[VDMatch]:

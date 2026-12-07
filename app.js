@@ -1089,6 +1089,23 @@ function reviewView(r) {
   return { snap, ourPriceEx, indicative, theirRaw, theirVat, theirEx, diff };
 }
 
+// Flags written by the scraper / Visual Displays repair into competitor_matches.notes
+// (exact marker text — see scraper/visual_displays.py). Shown on Needs review rows only.
+function matchNoteFlags(r) {
+  const n = r.notes || '';
+  if (!n || r.match_status !== 'review') return '';
+  const pill = (bg, fg, icon, text, tip) =>
+    `<div style="padding:0 10px 8px"><span title="${tip.replace(/"/g,'&quot;')}" style="background:${bg};color:${fg};border-radius:4px;padding:2px 7px;font-size:11px;font-weight:600;display:inline-flex;align-items:center;gap:4px"><i class="ti ${icon}" style="font-size:12px"></i>${text}</span></div>`;
+  let out = '';
+  if (n.includes('SKU not on this page'))
+    out += pill('#fee2e2', '#b91c1c', 'ti-alert-triangle', 'SKU not on this page',
+                'Our SKU is not one of the variants on this competitor page — wrong page matched');
+  if (n.includes('Back in Visual Displays catalogue'))
+    out += pill('var(--ab)', 'var(--amb)', 'ti-rotate-clockwise', 'Back in catalogue',
+                'Was archived as removed from Visual Displays; the product is back — check and confirm');
+  return out;
+}
+
 function renderReviewRows(rows) {
   $('review-tbody').innerHTML = rows.map(r => {
     const sku   = r.skus        || {};
@@ -1176,6 +1193,7 @@ function renderReviewRows(rows) {
               <div style="font-weight:500;color:var(--t2)">${comp.name||'—'}</div>
               <div style="font-size:11px;color:var(--t3);margin-top:2px">No URL set</div>
              </div>`}
+        ${matchNoteFlags(r)}
       </td>
       <td style="white-space:nowrap;font-weight:500">
         ${theirEx

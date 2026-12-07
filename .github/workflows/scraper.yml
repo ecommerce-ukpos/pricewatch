@@ -17,6 +17,8 @@ on:
           - discover    # URL discovery — find new competitor product pages
           - check       # SKU list check: discovery, THEN rescrape, for the listed SKUs (app "SKU list check")
           - harrison_stock  # Harrison Products stock check (app "Check Competitor Stock" page)
+          - vd_variant_repair_dry_run  # Visual Displays: report bare-URL variant fixes, writes nothing
+          - vd_variant_repair          # Visual Displays: set ?variant= URLs, note "SKU not on this page", archive 404s
       scraper_skus:
         description: 'Comma-separated SKU IDs (optional — targets specific SKUs only)'
         required: false
@@ -140,3 +142,21 @@ jobs:
           SCRAPER_DELAY_MIN:    '2'
           SCRAPER_DELAY_MAX:    '5'
         run: python scraper/${{ github.event.inputs.harrison_mode == 'probe' && 'harrison_probe.py' || 'harrison_stock.py' }}
+      - name: Visual Displays variant repair
+        if: steps.job.outputs.job == 'vd_variant_repair' || steps.job.outputs.job == 'vd_variant_repair_dry_run'
+        env:
+          SUPABASE_URL:         ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          SCRAPER_SKUS:         ${{ github.event.inputs.scraper_skus || '' }}
+        run: |
+          ARGS="--csv vd_variants.csv"
+          if [ "${{ steps.job.outputs.job }}" = "vd_variant_repair_dry_run" ]; then ARGS="$ARGS --dry-run"; fi
+          if [ -n "$SCRAPER_SKUS" ]; then ARGS="$ARGS --sku $SCRAPER_SKUS"; fi
+          python scripts/discover_vd_variants.py $ARGS
+      - name: Upload Visual Displays variant audit
+        if: ${{ !cancelled() && (steps.job.outputs.job == 'vd_variant_repair' || steps.job.outputs.job == 'vd_variant_repair_dry_run') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: vd-variant-audit
+          path: vd_variants.csv
+          if-no-files-found: ignore

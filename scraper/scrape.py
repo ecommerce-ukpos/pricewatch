@@ -37,6 +37,14 @@ DisplayWizard special handling:
   - Prices are inc-VAT (competitor vat_status='inc' handles normalisation)
   - Persists the canonical variant URL back to competitor_matches (Case A fast path)
 
+Visual Displays special handling:
+  - Shopify; price comes from the variant whose SKU == our sku_id (/products/<handle>.js)
+  - Never falls back to the page price (that read £2.99 off 404 pages)
+  - Product removed (page AND .js return 404) → match archived as 'unavailable'
+    with a dated note; no snapshot written
+  - Each run re-checks archived Visual Displays matches; one that is back moves
+    to 'review' in Match Manager with the note "Back in Visual Displays catalogue"
+
 Snap Frames Warehouse special handling:
   - Custom OpenCart theme with no standard price class
   - Prices are in <h2> elements inside .list-unstyled, before #product
@@ -62,6 +70,7 @@ import logging
 import os
 import random
 import re
+import time
 import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Optional
@@ -110,6 +119,11 @@ from display_pro import (
 )
 from visual_displays import (
     VISUAL_DISPLAYS_DOMAIN,
+    NOTE_ARCHIVED,
+    NOTE_BACK,
+    NOTE_NOT_ON_PAGE,
+    add_vd_note,
+    strip_vd_notes,
     match_vd_variant,
     js_url as vd_js_url,
 )
@@ -239,6 +253,26 @@ async def _fetch_shopify_product_js(js_endpoint: str, context: BrowserContext) -
         return json.loads(await page.inner_text("body"))
     except Exception:
         return None
+    finally:
+        try: await page.close()
+        except Exception: pass
+
+
+async def _fetch_vd_product_js(js_endpoint: str, context: BrowserContext):
+    """Visual Displays /products/<handle>.js → (payload or None, HTTP status or None).
+    The status lets the caller tell a removed product (404) from a passing error."""
+    page = await context.new_page()
+    try:
+        resp = await page.goto(js_endpoint, wait_until="domcontentloaded", timeout=10000)
+        status = resp.status if resp else None
+        if status != 200:
+            return None, status
+        try:
+            return json.loads(await page.inner_text("body")), status
+        except Exception:
+            return None, status
+    except Exception:
+        return None, None
     finally:
         try: await page.close()
         except Exception: pass
@@ -483,6 +517,7 @@ async def scrape_product_page(
         "_alplas_variation_url": None,
         "_dw_variant_url": None,
         "_vd_variant_url": None,
+        "_vd_gone": False,
     }
 
     if is_category_url(url):
@@ -640,7 +675,8 @@ async def scrape_product_page(
 
     page = await context.new_page()
     try:
-        await page.goto(url, wait_until="domcontentloaded", timeout=TIMEOUT_MS)
+        page_resp   = await page.goto(url, wait_until="domcontentloaded", timeout=TIMEOUT_MS)
+        page_status = page_resp.status if page_resp else None
         await page.wait_for_timeout(10000)
 
         full_text              = await page.inner_text("body")
@@ -733,9 +769,18 @@ async def scrape_product_page(
         # product URL gives the wrong price for every other size. Match on
         # variant.sku == our sku_id, then price and URL come from that variant.
         # Multi-variant product with no SKU match → no price (never guess).
+        # Never falls back to the page price: on a removed product that read
+        # £2.99 off the 404 page and saved it as in stock.
         elif VISUAL_DISPLAYS_DOMAIN in competitor_domain and sku:
-            product_js = await _fetch_shopify_product_js(vd_js_url(url), context)
-            if product_js:
+            no_fallback = True
+            product_js, js_status = await _fetch_vd_product_js(vd_js_url(url), context)
+            if js_status == 404 and page_status == 404:
+                price = None
+                result["availability"] = "unavailable"
+                result["error"]        = "Visual Displays product removed (HTTP 404)"
+                result["_vd_gone"]     = True
+                log.info(f"  VD: product removed (404) — {url}")
+            elif product_js:
                 vd = match_vd_variant(product_js, sku.get("sku_id", ""), url)
                 if vd:
                     price = vd.price
@@ -752,9 +797,15 @@ async def scrape_product_page(
                 else:
                     price = None
                     result["error"] = f"No Visual Displays variant with SKU {sku.get('sku_id')}"
-                    no_fallback = True
             else:
-                log.debug("  VD product .js unavailable — falling back to generic extraction")
+                # Timeout / server error / one of the two URLs still answering:
+                # not proof the product is gone, so no price and no archive.
+                price = None
+                result["availability"] = "error"
+                result["error"] = (
+                    f"Visual Displays product data not available "
+                    f"(page HTTP {page_status}, .js HTTP {js_status})"
+                )
 
         # ── Indigo Displays: Magento custom-option dropdown (e.g. A4 / A3) ─────
         # The site can't preselect an option from the URL, so the chosen option is
@@ -873,6 +924,7 @@ async def scrape_match(
         "_alplas_variation_url": None,
         "_dw_variant_url":     None,
         "_vd_variant_url":     None,
+        "_vd_gone":            False,
     }
 
     ctx = await new_stealth_context(browser)
@@ -897,6 +949,7 @@ async def scrape_match(
         snapshot["_alplas_variation_url"] = result.get("_alplas_variation_url")
         snapshot["_dw_variant_url"]       = result.get("_dw_variant_url")
         snapshot["_vd_variant_url"]       = result.get("_vd_variant_url")
+        snapshot["_vd_gone"]              = bool(result.get("_vd_gone"))
         same_pack = bool(result.get("_same_pack"))
 
         if price:
@@ -963,6 +1016,99 @@ async def scrape_match(
     return snapshot
 
 
+# ── Visual Displays: re-check archived matches ────────────────────────────────
+
+def recheck_vd_unavailable(sb: Client, comps: dict, specific_skus: list, specific_comp_ids: list) -> dict:
+    """
+    Archived ('unavailable') Visual Displays matches: if the product is back
+    (/products/<handle>.js answers 200), move the match to 'review' in Match
+    Manager with the note "Back in Visual Displays catalogue". If our SKU is
+    back but not among the page's variants, it still goes to review, also
+    noted "SKU not on this page". Still 404 → left archived.
+    """
+    stats = {"checked": 0, "back": 0, "still_gone": 0, "errors": 0}
+    vd_ids = [cid for cid, c in comps.items() if VISUAL_DISPLAYS_DOMAIN in (c.get("domain") or "")]
+    if specific_comp_ids:
+        vd_ids = [i for i in vd_ids if i in specific_comp_ids]
+    if not vd_ids:
+        return stats
+
+    q = (
+        sb.table("competitor_matches")
+        .select("id, sku_id, competitor_id, competitor_url, notes")
+        .in_("competitor_id", vd_ids)
+        .eq("match_status", "unavailable")
+        .not_.is_("competitor_url", "null")
+    )
+    if specific_skus:
+        q = q.in_("sku_id", specific_skus)
+    rows = q.execute().data or []
+    if not rows:
+        return stats
+    log.info(f"Re-checking {len(rows)} archived Visual Displays matches")
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json,text/javascript,*/*;q=0.8",
+    }
+    product_cache: dict = {}
+    with httpx.Client(follow_redirects=True, timeout=20, headers=headers) as client:
+        for row in rows:
+            stats["checked"] += 1
+            js = vd_js_url(row["competitor_url"])
+            try:
+                if js not in product_cache:
+                    r = client.get(js)
+                    product_cache[js] = (r.status_code, r.json() if r.status_code == 200 else None)
+                    time.sleep(random.uniform(0.5, 1.5))
+                status, product = product_cache[js]
+            except Exception as e:
+                stats["errors"] += 1
+                log.warning(f"  VD recheck failed for {row['sku_id']}: {e}")
+                continue
+
+            if status == 404:
+                stats["still_gone"] += 1
+                continue
+            if status != 200 or not product:
+                stats["errors"] += 1
+                log.warning(f"  VD recheck {row['sku_id']}: HTTP {status} — left archived")
+                continue
+
+            notes = strip_vd_notes(row.get("notes"), NOTE_ARCHIVED)
+            now   = datetime.now(timezone.utc).isoformat()
+            updates = {
+                "match_status":   "review",
+                "human_reviewed": False,
+                "updated_at":     now,
+            }
+            vd = match_vd_variant(product, row["sku_id"], row["competitor_url"])
+            if vd:
+                updates["competitor_url"]      = vd.url
+                updates["indicative_price"]    = vd.price
+                updates["indicative_price_at"] = now
+                notes = strip_vd_notes(notes, NOTE_NOT_ON_PAGE)
+            else:
+                notes = add_vd_note(notes, NOTE_NOT_ON_PAGE, row["competitor_url"].split("?")[0])
+            updates["notes"] = add_vd_note(notes, NOTE_BACK, "check and confirm")
+            try:
+                sb.table("competitor_matches").update(updates).eq("id", row["id"]).execute()
+                stats["back"] += 1
+                log.info(f"  ↺ {row['sku_id']} back in Visual Displays catalogue → review")
+            except Exception as e:
+                stats["errors"] += 1
+                log.error(f"  VD recheck DB update failed for {row['sku_id']}: {e}")
+
+    log.info(
+        f"VD archived re-check: checked={stats['checked']} back={stats['back']} "
+        f"still_gone={stats['still_gone']} errors={stats['errors']}"
+    )
+    return stats
+
+
 # ── Main runner ────────────────────────────────────────────────────────────────
 
 async def run_scraper(trigger: str = "scheduled"):
@@ -982,7 +1128,7 @@ async def run_scraper(trigger: str = "scheduled"):
         .select(
             "sku_id, competitor_id, competitor_url, competitor_title, "
             "confidence, match_status, updated_at, competitor_image_url, "
-            "previous_url, awaiting_scrape"
+            "previous_url, awaiting_scrape, notes"
         )
         .in_("match_status", ["matched", "amended"])
         .not_.is_("competitor_url", "null")
@@ -1033,8 +1179,25 @@ async def run_scraper(trigger: str = "scheduled"):
 
     log.info(f"  {len(work_items)} work items")
 
-    stats = {"attempted": 0, "succeeded": 0, "failed": 0, "oos": 0, "amended_promoted": 0}
+    stats = {"attempted": 0, "succeeded": 0, "failed": 0, "oos": 0, "amended_promoted": 0,
+             "vd_archived": 0}
     sem   = asyncio.Semaphore(WORKERS)
+
+    def archive_vd_match(sku: dict, comp: dict, match: dict):
+        """Visual Displays removed the product (404): archive the match, no snapshot."""
+        sb.table("competitor_matches").update({
+            "match_status":    "unavailable",
+            "awaiting_scrape": False,
+            "updated_at":      datetime.now(timezone.utc).isoformat(),
+            "notes":           add_vd_note(
+                strip_vd_notes(match.get("notes"), NOTE_BACK),
+                NOTE_ARCHIVED, "product page returns 404"),
+        }).eq("sku_id", sku["sku_id"]).eq("competitor_id", comp["id"]).execute()
+        stats["vd_archived"] += 1
+        log.info(
+            f"  ⊘ {sku['sku_id']} × {comp['domain']} archived "
+            f"({match.get('match_status')} → unavailable): product removed"
+        )
 
     async def process_item(sku: dict, comp: dict, match: dict):
         async with sem:
@@ -1042,6 +1205,9 @@ async def run_scraper(trigger: str = "scheduled"):
             was_amended = match.get("match_status") == "amended"
             try:
                 snap = await scrape_match(browser, sb, sku, comp, match, run_id)
+                if snap.get("_vd_gone"):
+                    archive_vd_match(sku, comp, match)
+                    return
                 write_snapshot(sb, snap)
                 create_alerts(sb, snap, sku, comp, run_id)
 
@@ -1147,7 +1313,7 @@ async def run_scraper(trigger: str = "scheduled"):
                 sb.table("competitor_matches")
                 .select(
                     "sku_id, competitor_id, competitor_url, competitor_title, "
-                    "confidence, match_status, updated_at, competitor_image_url"
+                    "confidence, match_status, updated_at, competitor_image_url, notes"
                 )
                 .eq("match_status", "review")
                 .not_.is_("competitor_url", "null")
@@ -1183,6 +1349,10 @@ async def run_scraper(trigger: str = "scheduled"):
                 match = {**match, "competitor_image_url": match.get("competitor_image_url") or "skip",
                          "updated_at": datetime.now(timezone.utc).isoformat()}
                 snap = await scrape_match(browser, sb, sku, comp, match, run_id)
+                if snap.get("_vd_gone"):
+                    archive_vd_match(sku, comp, match)
+                    ind_stats["failed"] += 1
+                    return
                 row = {
                     "sku_id":              snap["sku_id"],
                     "competitor_id":       snap["competitor_id"],
@@ -1228,6 +1398,12 @@ async def run_scraper(trigger: str = "scheduled"):
             await asyncio.gather(*[process_indicative(s, c, m) for s, c, m in ind_items])
         await browser.close()
 
+    try:
+        vd_recheck = recheck_vd_unavailable(sb, comps, specific_skus, specific_comp_ids)
+    except Exception as e:
+        vd_recheck = {"checked": 0, "back": 0, "still_gone": 0, "errors": 1}
+        log.error(f"VD archived re-check failed: {e}")
+
     update = {
         "status": "complete", "completed_at": datetime.now(timezone.utc).isoformat(),
         "skus_attempted": stats["attempted"], "skus_succeeded": stats["succeeded"],
@@ -1247,7 +1423,8 @@ async def run_scraper(trigger: str = "scheduled"):
     log.info(
         f"Run {run_id} complete — attempted={stats['attempted']} "
         f"succeeded={stats['succeeded']} failed={stats['failed']} "
-        f"oos={stats['oos']} amended_promoted={stats['amended_promoted']} | "
+        f"oos={stats['oos']} amended_promoted={stats['amended_promoted']} "
+        f"vd_archived={stats['vd_archived']} vd_back={vd_recheck['back']} | "
         f"indicative attempted={ind_stats['attempted']} priced={ind_stats['priced']}"
     )
 

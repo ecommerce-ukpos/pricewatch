@@ -29,6 +29,19 @@ Runs one competitor at a time. For each competitor:
     within 10 points) both written. Confirmed matches (match_status='matched')
     are never overwritten.
 
+VISUAL DISPLAYS (Shopify) — variant-level matching
+──────────────────────────────────────────────────
+  One product page holds many variants (sizes / colours / fixings), each with
+  its own SKU and price; the page shows only the first. Their variant SKUs are
+  our SKU codes. So for every Visual Displays page:
+    1. Fetch /products/<handle>.js (all variants, SKUs, prices in pence).
+    2. Every variant whose SKU is one of our active SKUs is written straight in
+       as a 'review' match: URL <page>?variant=<id>, that variant's own price,
+       confidence 100, match_method 'vd_variant_sku'. No Claude call.
+    3. Variants whose SKU is NOT one of ours go to Claude with the full variant
+       list; Claude must name the exact variant_id or nothing is written.
+  A bare page URL is never written for a multi-variant Visual Displays product.
+
 ENVIRONMENT VARIABLES
 ─────────────────────
   SUPABASE_URL          required
@@ -63,6 +76,16 @@ import httpx
 from supabase import create_client
 
 from indigo_displays import INDIGO_DOMAIN, scrape_indigo_page
+from visual_displays import (
+    VISUAL_DISPLAYS_DOMAIN,
+    NOTE_ARCHIVED,
+    NOTE_NOT_ON_PAGE,
+    child_code as vd_child_code,
+    js_url as vd_js_url,
+    price_gbp as vd_price_gbp,
+    strip_vd_notes,
+    variant_url as vd_variant_url,
+)
 from common import (
     is_category_url, USER_AGENTS,
     detect_vat, detect_oos, diff_pct, normalise_price, extract_pack_qty,
@@ -926,8 +949,32 @@ def claude_match(comp: dict, candidates: list[dict]) -> list[dict]:
         for i, c in enumerate(candidates)
     ])
 
-    price_str = f"£{comp['price']:.2f}" if comp.get("price") else "unknown"
+    variants  = comp.get("variants") or []
+    if variants:
+        price_str = "varies by variant — see the variant list"
+    else:
+        price_str = f"£{comp['price']:.2f}" if comp.get("price") else "unknown"
     codes_str = ", ".join(comp["sku_codes"]) if comp.get("sku_codes") else "none found"
+
+    variant_block = ""
+    variant_rule  = ""
+    variant_fmt   = ""
+    if variants:
+        vlines = "\n".join(
+            f"  variant_id={v['variant_id']} | {v['title']} | "
+            + (f"£{v['price']:.2f}" if v.get("price") is not None else "price unknown")
+            + (f" | their code {v['sku']}" if v.get("sku") else "")
+            for v in variants
+        )
+        variant_block = f"""
+This page sells several variants, each a different product with its own price:
+{vlines}
+"""
+        variant_rule = """- This page has several variants. For every match you MUST give the variant_id of the
+  ONE variant that is the same product as our SKU (same size, colour, fixing, pack).
+  If no single variant above is that product, do not return that SKU.
+"""
+        variant_fmt = ', "variant_id": "1234567890"'
 
     prompt = f"""You are a product matching expert for a UK point-of-sale and display products business.
 
@@ -937,7 +984,7 @@ A competitor is selling the following product:
   Description: {comp['description'] or 'not available'}
   Price: {price_str} (may be inc or ex VAT — unknown)
   Product codes on page: {codes_str}
-
+{variant_block}
 Our SKU catalogue candidates (pre-filtered by keyword relevance):
 {cand_text}
 
@@ -952,12 +999,12 @@ Rules:
 - Material must broadly match (acrylic≠wood, aluminium≠plastic)
 - Product type must match (a snap frame is not a leaflet holder)
 - If no candidate is a genuine match, say so
-
+{variant_rule}
 Respond ONLY with a JSON array. No preamble, no explanation outside the JSON.
 Format:
 [
-  {{"sku_id": "SKU123", "confidence": 75, "reasoning": "one sentence"}},
-  {{"sku_id": "SKU456", "confidence": 60, "reasoning": "one sentence"}}
+  {{"sku_id": "SKU123", "confidence": 75, "reasoning": "one sentence"{variant_fmt}}},
+  {{"sku_id": "SKU456", "confidence": 60, "reasoning": "one sentence"{variant_fmt}}}
 ]
 
 Return up to 3 matches in descending confidence order. Return [] if no match."""
@@ -1034,6 +1081,52 @@ def upsert_match(sb, sku_id: str, competitor_id: int, url: str, title: str,
         },
         on_conflict="sku_id,competitor_id",
     ).execute()
+
+
+# ── Visual Displays helpers ───────────────────────────────────────────────────
+
+def fetch_vd_product(client: httpx.Client, url: str) -> Optional[dict]:
+    """Visual Displays /products/<handle>.js — all variants with SKUs. None on failure."""
+    if "/products/" not in (url or ""):
+        return None
+    try:
+        r = client.get(vd_js_url(url), timeout=PAGE_TIMEOUT, follow_redirects=True,
+                       headers={"User-Agent": _ua(),
+                                "Accept": "application/json,text/javascript,*/*;q=0.8"})
+        if r.status_code == 200:
+            return r.json()
+        log.debug(f"  VD .js HTTP {r.status_code} for {url}")
+    except Exception as e:
+        log.debug(f"  VD .js fetch failed for {url}: {e}")
+    return None
+
+
+def vd_variant_rows(product: dict, page_url: str) -> list[dict]:
+    rows = []
+    for v in (product or {}).get("variants") or []:
+        if v.get("id") is None:
+            continue
+        rows.append({
+            "variant_id": str(v["id"]),
+            "sku":        vd_child_code(v.get("sku")),
+            "title":      str(v.get("title") or v.get("public_title") or ""),
+            "price":      vd_price_gbp(v),
+            "url":        vd_variant_url(page_url, v["id"]),
+        })
+    return rows
+
+
+def clear_vd_flags(sb, sku_id: str, competitor_id: int):
+    """A fresh variant-level match replaces any archived / wrong-page note."""
+    try:
+        res = sb.table("competitor_matches").select("id,notes") \
+                .eq("sku_id", sku_id).eq("competitor_id", competitor_id).execute().data
+        if res and res[0].get("notes"):
+            new = strip_vd_notes(res[0]["notes"], NOTE_ARCHIVED, NOTE_NOT_ON_PAGE)
+            if new != res[0]["notes"]:
+                sb.table("competitor_matches").update({"notes": new}).eq("id", res[0]["id"]).execute()
+    except Exception as e:
+        log.debug(f"  Could not clear VD notes for {sku_id}: {e}")
 
 
 # ── Snapshot writer ───────────────────────────────────────────────────────────
@@ -1115,6 +1208,10 @@ def run_discovery():
 
     log.info(f"Loaded {len(all_skus)} SKUs")
 
+    # Every active SKU code (before any SKU-list filter) — a Visual Displays
+    # variant carrying one of these codes is OUR product, never sent to Claude.
+    all_active_codes = {s["sku_id"].upper() for s in all_skus}
+
     # ── Optional SKU-list mode (DISCOVER_SKUS) ────────────────────────────────
     # Restricts matching to the listed SKUs only (e.g. a slow-sellers price check sent from
     # the app's "SKU list check" screen). Competitor pages are still harvested as normal;
@@ -1177,7 +1274,10 @@ def run_discovery():
             "urls_harvested": 0, "pages_fetched": 0, "pages_empty": 0,
             "filtered_no_keywords": 0, "claude_calls": 0,
             "matches_written": 0, "no_match": 0,
+            "vd_sku_matches": 0, "vd_no_variant": 0,
         }
+        is_vd       = VISUAL_DISPLAYS_DOMAIN in (comp.get("domain") or "")
+        sku_by_code = {s["sku_id"].upper(): s for s in all_skus}
 
         # Insert discovery_runs row — marks that we have attempted this competitor
         try:
@@ -1248,6 +1348,50 @@ def run_discovery():
                 comp_title        = profile.get("title", "")
                 comp_codes        = set(profile.get("sku_codes", []))
 
+                # ── Visual Displays: variant-level matching ─────────────────────
+                vd_variants = None          # variants offered to Claude (multi-variant page)
+                if is_vd:
+                    vd_product = fetch_vd_product(client, url)
+                    if not vd_product:
+                        stats["pages_empty"] += 1
+                        log.debug(f"  VD: no variant data for {url} — skipped (no bare-URL match)")
+                        continue
+                    vrows = vd_variant_rows(vd_product, url)
+                    vd_title = (vd_product.get("title") or comp_title or "").strip()
+                    if vd_title:
+                        comp_title = vd_title
+                    leftover = []
+                    for v in vrows:
+                        if v["sku"] and v["sku"] in sku_by_code:
+                            s = sku_by_code[v["sku"]]
+                            if (s["sku_id"], cid) in confirmed_pairs:
+                                continue
+                            title = f"{comp_title} – {v['title']}" if len(vrows) > 1 else comp_title
+                            upsert_match(sb, s["sku_id"], cid, v["url"], title,
+                                         100, "vd_variant_sku",
+                                         f"Visual Displays variant SKU {v['sku']} = our SKU")
+                            clear_vd_flags(sb, s["sku_id"], cid)
+                            if v["price"] is not None:
+                                write_snapshot(sb, s, cid, v["url"], v["price"],
+                                               comp.get("vat_status") or "ex", html,
+                                               100, discovery_run_id)
+                            confirmed_pairs.add((s["sku_id"], cid))
+                            stats["matches_written"] += 1
+                            stats["vd_sku_matches"] += 1
+                            log.info(f"  ✓ {s['sku_id']} × {cname} variant SKU match "
+                                     f"'{v['title']}' £{v['price']}")
+                        elif v["sku"] and v["sku"] in all_active_codes:
+                            continue   # ours, but outside this SKU-list run — never re-route to Claude
+                        else:
+                            leftover.append(v)
+                    if not leftover:
+                        continue       # every variant accounted for — no Claude call
+                    if len(vrows) > 1:
+                        vd_variants = leftover
+                        comp_price  = None   # page price is only the first variant's
+                    elif leftover[0]["price"] is not None:
+                        comp_price  = leftover[0]["price"]
+
                 # Phase 3 — Keyword pre-filter
                 # Score competitor product against every SKU
                 # Keep top BATCH_SIZE candidates for Claude
@@ -1280,7 +1424,11 @@ def run_discovery():
                 # Phase 4 — Claude matching
                 stats["claude_calls"] += 1
                 try:
-                    matches = claude_match(profile, candidates)
+                    matches = claude_match(
+                        {**profile, "title": comp_title, "price": comp_price,
+                         "variants": vd_variants},
+                        candidates,
+                    )
                     api_fails = 0
                 except ClaudeAPIError as e:
                     api_fails += 1
@@ -1321,14 +1469,37 @@ def run_discovery():
                         log.debug(f"  Already confirmed: {sku_id} × {cname}")
                         continue
 
-                    upsert_match(sb, sku_id, cid, url, comp_title,
+                    # Visual Displays multi-variant page: Claude must name the exact
+                    # variant; the match URL and price are that variant's. No variant
+                    # → nothing written (a bare URL would price the first variant).
+                    write_url, write_title, write_price = url, comp_title, comp_price
+                    if vd_variants:
+                        vid = str(match.get("variant_id") or "").strip()
+                        v = next((x for x in vd_variants if x["variant_id"] == vid), None)
+                        if v is None:
+                            stats["vd_no_variant"] += 1
+                            log.info(f"  ✗ {sku_id} × {cname}: Claude gave no valid variant "
+                                     f"(variant_id={vid or 'none'}) — not written")
+                            continue
+                        write_url   = v["url"]
+                        write_title = f"{comp_title} – {v['title']}"
+                        write_price = v["price"]
+
+                    upsert_match(sb, sku_id, cid, write_url, write_title,
                                  confidence, "claude_sitemap", reasoning)
+                    if is_vd:
+                        clear_vd_flags(sb, sku_id, cid)
 
                     # Write provisional price snapshot using the price already on hand.
                     # Indigo: if a dropdown option changes the price, the page price is only
                     # the base — skip the provisional price until #option: is set on the URL.
                     sku_obj = next((s for s in all_skus if s["sku_id"] == sku_id), None)
-                    if INDIGO_DOMAIN in (comp.get("domain") or "") and not scrape_indigo_page(html, url).success:
+                    if is_vd:
+                        if sku_obj and write_price:
+                            write_snapshot(sb, sku_obj, cid, write_url,
+                                           write_price, comp.get("vat_status") or "ex", html,
+                                           confidence, discovery_run_id)
+                    elif INDIGO_DOMAIN in (comp.get("domain") or "") and not scrape_indigo_page(html, url).success:
                         log.info(f"  Indigo page has priced options — no provisional price for {sku_id}; "
                                  "set #option:<name> on the match URL in Match Manager")
                     elif sku_obj and comp_price:
@@ -1357,6 +1528,9 @@ def run_discovery():
         log.info(f"  Filtered (no match): {stats['filtered_no_keywords']}")
         log.info(f"  Claude calls:        {stats['claude_calls']}")
         log.info(f"  Matches written:     {stats['matches_written']}")
+        if is_vd:
+            log.info(f"    of which VD variant-SKU matches: {stats['vd_sku_matches']}")
+            log.info(f"  VD: Claude gave no valid variant: {stats['vd_no_variant']}")
         log.info(f"  No match found:      {stats['no_match']}")
 
         # Update discovery_runs row with completion stats
