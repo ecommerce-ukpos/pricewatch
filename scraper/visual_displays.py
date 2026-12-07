@@ -64,6 +64,51 @@ VD_NOTE_MARKERS  = (NOTE_ARCHIVED, NOTE_BACK, NOTE_NOT_ON_PAGE)
 _DATE_TAG = r"\[\d{4}-\d{2}-\d{2}\]"
 
 
+# Visual Displays rate-limits /products/<handle>.js hard (HTTP 429 after a few
+# quick requests). Every direct fetch goes through these: one at a time, paced,
+# and a 429 is retried after Retry-After (or a growing wait), never treated as
+# "product removed".
+VD_MIN_GAP_S      = 2.5
+VD_429_RETRIES    = 4
+VD_429_BACKOFF_S  = (15, 30, 60, 120)
+
+
+def _retry_after(resp, attempt: int) -> float:
+    try:
+        ra = float(resp.headers.get("retry-after") or 0)
+    except (TypeError, ValueError):
+        ra = 0
+    return max(ra, VD_429_BACKOFF_S[min(attempt, len(VD_429_BACKOFF_S) - 1)])
+
+
+def vd_get(client, url: str, **kw):
+    """Sync httpx GET with VD pacing + 429 retry. Returns the final response."""
+    import time
+    for attempt in range(VD_429_RETRIES + 1):
+        time.sleep(VD_MIN_GAP_S)
+        r = client.get(url, **kw)
+        if r.status_code != 429 or attempt == VD_429_RETRIES:
+            return r
+        wait = _retry_after(r, attempt)
+        log.info(f"  VD 429 — waiting {wait:.0f}s before retry {attempt + 1} ({url})")
+        time.sleep(wait)
+    return r
+
+
+async def vd_get_async(client, url: str, **kw):
+    """Async httpx GET with VD pacing + 429 retry. Callers must run one at a time."""
+    import asyncio
+    for attempt in range(VD_429_RETRIES + 1):
+        await asyncio.sleep(VD_MIN_GAP_S)
+        r = await client.get(url, **kw)
+        if r.status_code != 429 or attempt == VD_429_RETRIES:
+            return r
+        wait = _retry_after(r, attempt)
+        log.info(f"  VD 429 — waiting {wait:.0f}s before retry {attempt + 1} ({url})")
+        await asyncio.sleep(wait)
+    return r
+
+
 def strip_vd_notes(notes: Optional[str], *markers: str) -> Optional[str]:
     """Remove dated notes carrying any of these markers (all VD markers if none given).
     Each note runs from its [YYYY-MM-DD] tag to the next tag or end of text."""

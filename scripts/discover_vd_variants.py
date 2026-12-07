@@ -37,7 +37,7 @@ Flags (for the workflow step):
     --force          Also re-check rows that already have ?variant=
     --sku SKU_ID     Only this SKU (repeatable)
     --csv PATH       Variant audit CSV (default: vd_variants.csv)
-    --concurrency N  Parallel fetches (default 3)
+    --concurrency N  Parallel fetches (default 1 — Visual Displays rate-limits; keep at 1)
 """
 
 import argparse
@@ -62,6 +62,7 @@ from visual_displays import (  # noqa: E402
     js_url,
     match_vd_variant,
     strip_vd_notes,
+    vd_get_async,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s — %(message)s")
@@ -122,7 +123,8 @@ async def fetch_product_js(client, url, sem):
     """→ (payload or None, HTTP status or None)"""
     async with sem:
         try:
-            r = await client.get(js_url(url), headers=HEADERS, timeout=20, follow_redirects=True)
+            r = await vd_get_async(client, js_url(url), headers=HEADERS, timeout=20,
+                                   follow_redirects=True)
             if r.status_code == 200:
                 return r.json(), 200
             log.warning(f"  HTTP {r.status_code} for {js_url(url)}")
@@ -130,8 +132,6 @@ async def fetch_product_js(client, url, sem):
         except Exception as e:
             log.warning(f"  Fetch error for {js_url(url)}: {e}")
             return None, None
-        finally:
-            await asyncio.sleep(1.0)
 
 
 def delete_provisional(sb, row, dry_run, stats):
@@ -278,7 +278,7 @@ def main():
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--sku", action="append", default=[], metavar="SKU_ID")
     ap.add_argument("--csv", default="vd_variants.csv")
-    ap.add_argument("--concurrency", type=int, default=3)
+    ap.add_argument("--concurrency", type=int, default=1)
     args = ap.parse_args()
 
     from supabase import create_client

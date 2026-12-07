@@ -85,6 +85,7 @@ from visual_displays import (
     price_gbp as vd_price_gbp,
     strip_vd_notes,
     variant_url as vd_variant_url,
+    vd_get,
 )
 from common import (
     is_category_url, USER_AGENTS,
@@ -1090,9 +1091,9 @@ def fetch_vd_product(client: httpx.Client, url: str) -> Optional[dict]:
     if "/products/" not in (url or ""):
         return None
     try:
-        r = client.get(vd_js_url(url), timeout=PAGE_TIMEOUT, follow_redirects=True,
-                       headers={"User-Agent": _ua(),
-                                "Accept": "application/json,text/javascript,*/*;q=0.8"})
+        r = vd_get(client, vd_js_url(url), timeout=PAGE_TIMEOUT, follow_redirects=True,
+                   headers={"User-Agent": _ua(),
+                            "Accept": "application/json,text/javascript,*/*;q=0.8"})
         if r.status_code == 200:
             return r.json()
         log.debug(f"  VD .js HTTP {r.status_code} for {url}")

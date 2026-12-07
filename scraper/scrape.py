@@ -124,6 +124,7 @@ from visual_displays import (
     NOTE_NOT_ON_PAGE,
     add_vd_note,
     strip_vd_notes,
+    vd_get,
     match_vd_variant,
     js_url as vd_js_url,
 )
@@ -265,6 +266,13 @@ async def _fetch_vd_product_js(js_endpoint: str, context: BrowserContext):
     try:
         resp = await page.goto(js_endpoint, wait_until="domcontentloaded", timeout=10000)
         status = resp.status if resp else None
+        for wait_s in (20, 60):          # Visual Displays rate-limits .js (HTTP 429)
+            if status != 429:
+                break
+            log.info(f"  VD 429 — waiting {wait_s}s then retrying {js_endpoint}")
+            await asyncio.sleep(wait_s)
+            resp = await page.goto(js_endpoint, wait_until="domcontentloaded", timeout=10000)
+            status = resp.status if resp else None
         if status != 200:
             return None, status
         try:
@@ -1061,9 +1069,8 @@ def recheck_vd_unavailable(sb: Client, comps: dict, specific_skus: list, specifi
             js = vd_js_url(row["competitor_url"])
             try:
                 if js not in product_cache:
-                    r = client.get(js)
+                    r = vd_get(client, js)   # paced, retries HTTP 429
                     product_cache[js] = (r.status_code, r.json() if r.status_code == 200 else None)
-                    time.sleep(random.uniform(0.5, 1.5))
                 status, product = product_cache[js]
             except Exception as e:
                 stats["errors"] += 1
