@@ -3473,6 +3473,7 @@ async function ccsLoadProgressive() {
       topScrollSync('cs-table', 'cs-scroll-top');
       $('ccs-status').textContent = done < total ? `Loading stock history… ${done.toLocaleString('en-GB')} of ${total.toLocaleString('en-GB')} products` : '';
     }
+    tsReapply(document.querySelector('#cs-table table'));   // figures are complete: sort again
     csSelUpdate();
   } catch (e) {
     if (tok === ccsToken) $('ccs-status').innerHTML = `<span style="color:var(--red)">Could not load stock history: ${csEsc(e.message)}</span>`;
@@ -4354,15 +4355,10 @@ function tsCellAt(tr, idx) {
   for (const c of tr.cells) { if (col === idx) return c; col += c.colSpan; if (col > idx) return null; }
   return null;
 }
-document.addEventListener('click', e => {
-  const th = e.target.closest('th');
-  if (!th || th.hasAttribute('onclick') || th.closest('.no-sort')) return;
-  if (e.target.closest('input,button,select,a')) return;
-  const table = th.closest('table');
-  if (!table || !table.tBodies.length) return;
+// Sort one table by a heading (desc = largest first), marking the heading ↑/↓.
+function tsSort(table, th, desc) {
   const idx = tsColumnIndex(th);
-  if (idx < 0) return;
-  const desc = th.classList.contains('sort-asc');
+  if (idx < 0 || !table.tBodies.length) return false;
   table.querySelectorAll('th.sort-asc, th.sort-desc').forEach(x => x.classList.remove('sort-asc', 'sort-desc'));
   th.classList.add(desc ? 'sort-desc' : 'sort-asc');
   const body = table.tBodies[0];
@@ -4386,6 +4382,36 @@ document.addEventListener('click', e => {
   keyed.forEach(k => body.appendChild(k.tr));
   fixed.forEach(tr => body.appendChild(tr));
   table.dispatchEvent(new CustomEvent('tablesorted', { bubbles: true }));
+  return true;
+}
+// The chosen sort is remembered per table (by the id of the box holding it) and put back
+// whenever that table is drawn again — Refresh, Go, tab switch, or reopening the app.
+const tsHome = table => table.closest('[id]');
+const tsLabel = th => th.textContent.replace(/\s+/g, ' ').trim();
+function tsSave(table, th, desc) {
+  const home = tsHome(table);
+  if (!home) return;
+  try { localStorage.setItem('pw_sort_' + home.id, JSON.stringify({ label: tsLabel(th), idx: tsColumnIndex(th), desc })); } catch (e) {}
+}
+function tsReapply(table) {
+  const home = table && tsHome(table);
+  if (!home || !table.tBodies.length) return;
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem('pw_sort_' + home.id) || 'null'); } catch (e) {}
+  if (!saved) return;
+  const ths = [...table.querySelectorAll('thead th')].filter(t => !t.hasAttribute('onclick') && t.colSpan === 1);
+  const th = ths.find(t => tsLabel(t) === saved.label && tsColumnIndex(t) === saved.idx)
+          || ths.find(t => tsLabel(t) === saved.label);
+  if (th) tsSort(table, th, saved.desc);
+}
+document.addEventListener('click', e => {
+  const th = e.target.closest('th');
+  if (!th || th.hasAttribute('onclick') || th.closest('.no-sort')) return;
+  if (e.target.closest('input,button,select,a')) return;
+  const table = th.closest('table');
+  if (!table || !table.tBodies.length) return;
+  const desc = th.classList.contains('sort-asc');
+  if (tsSort(table, th, desc)) tsSave(table, th, desc);
 });
 
 
@@ -4404,5 +4430,11 @@ function thWrapAll(root) {
 }
 thWrapAll(document);
 new MutationObserver(muts => {
-  for (const m of muts) for (const n of m.addedNodes) if (n.nodeType === 1) thWrapAll(n.tagName === 'TH' ? n.parentElement || n : n);
+  const tables = new Set();
+  for (const m of muts) for (const n of m.addedNodes) if (n.nodeType === 1) {
+    thWrapAll(n.tagName === 'TH' ? n.parentElement || n : n);
+    if (n.tagName === 'TABLE') tables.add(n);
+    else if (n.querySelectorAll) n.querySelectorAll('table').forEach(t => tables.add(t));
+  }
+  tables.forEach(tsReapply);                       // put back the remembered sort on a freshly drawn table
 }).observe(document.body, { childList: true, subtree: true });
