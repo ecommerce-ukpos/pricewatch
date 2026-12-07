@@ -9,7 +9,47 @@ const API_BASE      = 'https://uaqakssusydpjzrcznhb.supabase.co/functions/v1/api
 const ALLOWED_DOMAINS = ['ukpos.com'];
 
 let sb, currentUser, currentProfile;
-let skuPage = 1, skuLimit = 50, skuTotal = 0;
+/* ── Shared pager: per page 10 / 20 / 50 / 100 / All (0 = All), remembered per table ── */
+const PAGE_SIZES = [10, 20, 50, 100, 0];
+function pagerLoad(key, dflt) {
+  try { const v = localStorage.getItem('pw_pp_' + key); if (v !== null && PAGE_SIZES.includes(+v)) return +v; } catch (e) {}
+  return dflt;
+}
+function pagerSave(key, v) { try { localStorage.setItem('pw_pp_' + key, String(v)); } catch (e) {} }
+// sizeFn(n) and pageFn(n) are global function names the pager's controls call.
+function pagerHtml(total, page, limit, sizeFn, pageFn, noun = '') {
+  const pages = limit ? Math.max(1, Math.ceil(total / limit)) : 1;
+  page = Math.min(Math.max(1, page), pages);
+  const from = total ? (limit ? (page - 1) * limit + 1 : 1) : 0;
+  const to = limit ? Math.min(total, page * limit) : total;
+  const btn = (label, n, on, title) => `<button class="btn sm${n === page && on === 'cur' ? ' prim' : ''}" ${on === 'off' || on === 'cur' ? 'disabled' : `onclick="${pageFn}(${n})"`} title="${title || ''}" style="min-width:30px${on === 'cur' ? ';opacity:1;cursor:default' : ''}">${label}</button>`;
+  let nums = [];
+  if (pages > 1) {
+    const want = new Set([1, pages, page - 2, page - 1, page, page + 1, page + 2].filter(n => n >= 1 && n <= pages));
+    let prev = 0;
+    [...want].sort((a, b) => a - b).forEach(n => {
+      if (n - prev > 1) nums.push('<span style="padding:0 2px;color:var(--t3)">…</span>');
+      nums.push(btn(n, n, n === page ? 'cur' : 'on', 'Page ' + n));
+      prev = n;
+    });
+  }
+  return `<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <span>${from.toLocaleString('en-GB')}–${to.toLocaleString('en-GB')} of ${total.toLocaleString('en-GB')}${noun ? ' ' + noun : ''}</span>
+      <label style="display:flex;align-items:center;gap:6px">Per page
+        <select onchange="${sizeFn}(+this.value)" style="padding:3px 6px;border-radius:5px;border:1px solid var(--bm);background:var(--surface);font-size:11px">
+          ${PAGE_SIZES.map(n => `<option value="${n}" ${n === limit ? 'selected' : ''}>${n || 'All'}</option>`).join('')}
+        </select></label>
+    </div>
+    ${pages > 1 ? `<div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap">
+      ${btn('«', 1, page > 1 ? 'on' : 'off', 'First page')}${btn('‹', page - 1, page > 1 ? 'on' : 'off', 'Previous page')}
+      ${nums.join('')}
+      ${btn('›', page + 1, page < pages ? 'on' : 'off', 'Next page')}${btn('»', pages, page < pages ? 'on' : 'off', 'Last page')}
+    </div>` : '<div></div>'}`;
+}
+
+let skuPage = 1, skuLimit = pagerLoad('skus', 50), skuTotal = 0;
+function skuSetSize(n) { skuLimit = n; skuPage = 1; pagerSave('skus', n); loadSKUs(); }
+function skuGoPage(n) { skuPage = n; loadSKUs(); }
 let alertTab = 'crit';
 let currentCompId = null, currentCompName = null, currentCompSlug = null;
 let currentSkuId = null;
@@ -674,7 +714,7 @@ async function loadSKUs() {
   const diff  = $('fDiff')?.value || '';
   const vat   = $('fVat')?.value  || '';
   const stock = $('fStock')?.value || '';
-  let url = `/skus?page=${skuPage}&limit=${skuLimit}`;
+  let url = `/skus?page=${skuPage}&limit=${skuLimit || 200}`;
   if (q)     url += '&q='    + encodeURIComponent(q);
   if (diff)  url += '&diff=' + diff + `&red=${T.red}&amb=${T.amb}&par=${T.par}`;
   if (vat)   url += '&vat='  + vat;
@@ -682,8 +722,15 @@ async function loadSKUs() {
 
   try {
     const d = await authFetch(url);
-    const rows = d.data || [];
+    let rows = d.data || [];
     if (d.total !== undefined) skuTotal = d.total;
+    if (!skuLimit) {   // All: keep fetching 200 at a time
+      for (let pg = 2; rows.length < skuTotal; pg++) {
+        const more = await authFetch(url.replace(/page=\d+/, 'page=' + pg));
+        if (!more.data || !more.data.length) break;
+        rows = rows.concat(more.data);
+      }
+    }
 
     if (!rows.length) {
       $('skus-sub').textContent = `${skuTotal.toLocaleString()} snapshots`;
@@ -764,7 +811,7 @@ function applySkuCompetitorFilter() {
 
   $('skus-sub').textContent = comp
     ? `${rows.length.toLocaleString()} of ${skusAllData.length.toLocaleString()} SKUs matched by ${comp}`
-    : `${rows.length < skuLimit ? ((skuPage-1)*skuLimit + rows.length).toLocaleString() : skuPage > 1 ? 'Page ' + skuPage : rows.length.toLocaleString() + '+ SKUs'}`;
+    : `${skuTotal.toLocaleString()} SKUs`;
 
   if (!rows.length) {
     $('sku-tbody').innerHTML = '<tr><td colspan="11" style="text-align:center;color:var(--t2);padding:20px">No SKUs matched by this competitor</td></tr>';
@@ -780,20 +827,7 @@ function applySkuCompetitorFilter() {
   if (comp) {
     $('sku-pagination').innerHTML = `<span style="color:var(--t2)">${rows.length.toLocaleString()} SKUs matched by ${comp}</span><span></span>`;
   } else {
-    const from = (skuPage-1)*skuLimit+1, to = (skuPage-1)*skuLimit+rows.length;
-    $('sku-pagination').innerHTML = `
-      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-        <span>${from.toLocaleString()}–${to.toLocaleString()} of ${skuTotal.toLocaleString()}</span>
-        <select onchange="skuLimit=+this.value===0?999999:+this.value;skuPage=1;loadSKUs()" style="padding:3px 6px;border-radius:5px;border:1px solid var(--bm);background:var(--surface);font-size:11px">
-          <option value="50" ${skuLimit===50?'selected':''}>50 / page</option>
-          <option value="100" ${skuLimit===100?'selected':''}>100 / page</option>
-          <option value="250" ${skuLimit===250?'selected':''}>250 / page</option>
-        </select>
-      </div>
-      <div style="display:flex;gap:6px">
-        ${skuPage>1?`<button class="btn sm" onclick="skuPage--;loadSKUs()">← Prev</button>`:''}
-        ${rows.length===skuLimit?`<button class="btn sm" onclick="skuPage++;loadSKUs()">Next →</button>`:''}
-      </div>`;
+    $('sku-pagination').innerHTML = pagerHtml(skuTotal, skuLimit ? skuPage : 1, skuLimit, 'skuSetSize', 'skuGoPage', 'SKUs');
   }
 }
 
@@ -811,7 +845,9 @@ function filterSKUs() {
 ════════════════════════════════════════ */
 let matchTab     = 'review';
 let reviewPage   = 1;
-let reviewLimit  = 50;
+let reviewLimit  = pagerLoad('review', 50);
+function reviewSetSize(n) { reviewLimit = n; reviewPage = 1; pagerSave('review', n); renderReviewPage(); }
+function reviewGoPage(n) { reviewPage = n; renderReviewPage(); }
 let reviewAllRows = [];
 let reviewData    = [];
 let reviewLoaded  = false;
@@ -1007,25 +1043,12 @@ const sendAllBtn = $('send-all-rescrape');
 }
 
 function renderReviewPage() {
-  const lim   = reviewLimit === 999999 ? reviewData.length : reviewLimit;
+  const lim   = reviewLimit || reviewData.length || 1;
+  const pages = Math.max(1, Math.ceil(reviewData.length / lim));
+  reviewPage  = Math.min(Math.max(1, reviewPage), pages);
   const start = (reviewPage-1) * lim;
-  const page  = reviewData.slice(start, start+lim);
-  const from  = start+1, to = start+page.length;
-
-  renderReviewRows(page);
-
-  $('review-pagination').innerHTML = `
-    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-      <span>${from}–${to} of ${reviewData.length}</span>
-      <select onchange="reviewLimit=+this.value===0?999999:+this.value;reviewPage=1;renderReviewPage()"
-        style="padding:3px 6px;border-radius:5px;border:1px solid var(--bm);background:var(--surface);font-size:11px">
-        <option value="50">50/page</option><option value="100">100/page</option><option value="250">250/page</option>
-      </select>
-    </div>
-    <div style="display:flex;gap:6px">
-      ${reviewPage>1 ? `<button class="btn sm" onclick="reviewPage--;renderReviewPage()">← Prev</button>` : ''}
-      ${to<reviewData.length ? `<button class="btn sm" onclick="reviewPage++;renderReviewPage()">Next →</button>` : ''}
-    </div>`;
+  renderReviewRows(reviewData.slice(start, start+lim));
+  $('review-pagination').innerHTML = pagerHtml(reviewData.length, reviewPage, reviewLimit, 'reviewSetSize', 'reviewGoPage', 'matches');
 }
 
 // Single source of truth for what a Match Manager row displays: price, VAT, gap.
@@ -3428,6 +3451,25 @@ function ccsCells(r, p) {
   };
 }
 
+// Paging for the dashboard table: every row is drawn, rows outside the page are hidden, so
+// a column sort still sorts all rows (then goes back to page 1).
+let csPage = 1, csLimit = pagerLoad('ccs', 50);
+function csSetSize(n) { csLimit = n; csPage = 1; pagerSave('ccs', n); csApplyPage(); }
+function csGoPage(n) { csPage = n; csApplyPage(); }
+function csDataRows() { return [...document.querySelectorAll('#cs-table tbody tr')].filter(tr => ![...tr.cells].some(c => c.colSpan > 1)); }
+function csApplyPage() {
+  const rows = csDataRows();
+  const lim = csLimit || rows.length || 1;
+  const pages = Math.max(1, Math.ceil(rows.length / lim));
+  csPage = Math.min(Math.max(1, csPage), pages);
+  rows.forEach((tr, i) => { tr.style.display = (i >= (csPage - 1) * lim && i < csPage * lim) ? '' : 'none'; });
+  const pg = $('cs-pagination');
+  if (pg) pg.innerHTML = rows.length ? pagerHtml(rows.length, csPage, csLimit, 'csSetSize', 'csGoPage', 'products') : '';
+  csSelUpdate();
+}
+document.addEventListener('tablesorted', e => { if (e.target.closest && e.target.closest('#cs-table')) { csPage = 1; csApplyPage(); } });
+const csShownBoxes = () => [...document.querySelectorAll('#cs-table .cs-cb')].filter(b => b.closest('tr').style.display !== 'none');
+
 // Ticked rows (by Harrison code) for "View detail". Kept while you move around the app.
 const csSel = new Set();
 const csBox = r => r.harrison_sku
@@ -3439,7 +3481,7 @@ function csSelToggle(cb) {
   csSelUpdate();
 }
 function csSelAll(cb) {
-  document.querySelectorAll('#cs-table .cs-cb').forEach(x => { x.checked = cb.checked; if (cb.checked) csSel.add(x.dataset.h); else csSel.delete(x.dataset.h); });
+  csShownBoxes().forEach(x => { x.checked = cb.checked; if (cb.checked) csSel.add(x.dataset.h); else csSel.delete(x.dataset.h); });
   csSelUpdate();
 }
 function csSelClear() { csSel.clear(); document.querySelectorAll('#cs-table .cs-cb, #cs-cb-all').forEach(x => { x.checked = false; }); csSelUpdate(); }
@@ -3450,7 +3492,7 @@ function csSelUpdate() {
   $('cs-sel-info').style.display = n ? '' : 'none';
   $('cs-sel-info').textContent = `${n} selected`;
   $('cs-view-detail').innerHTML = `<i class="ti ti-chart-line"></i> View detail (${n})`;
-  const boxes = [...document.querySelectorAll('#cs-table .cs-cb')];
+  const boxes = csShownBoxes();
   const all = $('cs-cb-all');
   if (all) { all.checked = boxes.length > 0 && boxes.every(b => b.checked); all.indeterminate = !all.checked && boxes.some(b => b.checked); }
 }
@@ -3510,6 +3552,7 @@ function csRender() {
        <tr>${lvlHeads.map(h => `<th class="th-tight" style="${ctr}">${h}</th>`).join('')}</tr>`
     : `<tr>${box}${[...H.lead, ...lvlHeads, ...H.tail].map(h => `<th>${h}</th>`).join('')}</tr>`;
   $('cs-table').innerHTML = `<div class="tw"><table><thead>${thead}</thead><tbody>${body}</tbody></table></div>`;
+  csApplyPage();
   csSelUpdate();
 }
 
@@ -4260,6 +4303,7 @@ document.addEventListener('click', e => {
   headRows.forEach(tr => body.appendChild(tr));
   keyed.forEach(k => body.appendChild(k.tr));
   fixed.forEach(tr => body.appendChild(tr));
+  table.dispatchEvent(new CustomEvent('tablesorted', { bubbles: true }));
 });
 
 
