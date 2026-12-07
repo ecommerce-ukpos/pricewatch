@@ -9,6 +9,24 @@ const API_BASE      = 'https://uaqakssusydpjzrcznhb.supabase.co/functions/v1/api
 const ALLOWED_DOMAINS = ['ukpos.com'];
 
 let sb, currentUser, currentProfile;
+/* ── Scroll bar above a wide table: a thin bar that mirrors the table box's sideways scroll ── */
+function topScrollSync(tableWrapId, barId) {
+  const wrap = document.querySelector('#' + tableWrapId + ' .tw'), bar = $(barId);
+  if (!wrap || !bar) return;
+  const tbl = wrap.querySelector('table');
+  const wide = tbl && tbl.scrollWidth > wrap.clientWidth + 2;
+  bar.style.display = wide ? '' : 'none';
+  if (!wide) return;
+  bar.firstElementChild.style.width = tbl.scrollWidth + 'px';
+  bar.scrollLeft = wrap.scrollLeft;
+  if (wrap._topBar === bar) return;                 // already linked
+  wrap._topBar = bar;
+  let lock = false;
+  bar.addEventListener('scroll', () => { if (lock) { lock = false; return; } lock = true; wrap.scrollLeft = bar.scrollLeft; });
+  wrap.addEventListener('scroll', () => { if (lock) { lock = false; return; } lock = true; bar.scrollLeft = wrap.scrollLeft; });
+}
+window.addEventListener('resize', () => topScrollSync('cs-table', 'cs-scroll-top'));
+
 /* ── Shared pager: per page 10 / 20 / 50 / 100 / All (0 = All), remembered per table ── */
 const PAGE_SIZES = [10, 20, 50, 100, 0];
 function pagerLoad(key, dflt) {
@@ -3139,6 +3157,9 @@ let csView = 'in', csDispatchedAt = null, csCompsLoaded = false;
 // Dashboard date range (Dates bar). ccsApplied = dates last applied with Go; ccsHist = each
 // code's checks around those dates (key = Harrison code, else address); ccsMode as on the SKU page.
 let ccsApplied = null, ccsMode = 'all', ccsHist = null, ccsHistFor = '', ccsHistLoading = false;
+// Codes whose history for the applied dates hasn't arrived yet (shown as "…"), and a token so a
+// newer load (Go pressed again, Refresh) stops an older one part-way.
+let ccsPending = new Set(), ccsToken = 0;
 const csEsc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const csMoney = v => (v === null || v === undefined || v === '') ? '—' : '£' + Number(v).toFixed(2);
 // Whole pounds / whole units for sales figures on screen (unit prices keep pence via csMoney;
@@ -3215,8 +3236,8 @@ async function loadCompStock() {
     csRows = rows;
     await csLoadOurs(rows);
     ccsInitDates();
-    if (!csRunning || !ccsHist) await ccsLoadHist(true);
-    csRender();
+    if (!csRunning || !ccsHist) ccsLoadProgressive();   // renders straight away, fills in page by page
+    else csRender();
     if (csRunning || csDispatchedAt) csStartPoll(); else csStopPoll();
   } catch (e) {
     $('cs-table').innerHTML = `<div style="color:var(--red)">Could not load stock data: ${csEsc(e.message)}</div>`;
@@ -3320,9 +3341,9 @@ const csTheirCode = r => r.harrison_sku
   : '—';
 const csOurSku = r => (r.ukpos_skus || []).length ? `<strong>${csEsc(r.ukpos_skus.join(', '))}</strong>` : '';
 // Whole row opens the SKU page, except the Name cell (opens Harrison) and the checkbox / links.
-const csRowAttrs = r => r.harrison_sku
+const csRowAttrs = r => ` data-k="${csEsc(ccsKey(r))}"` + (r.harrison_sku
   ? ` class="cs-row" data-h="${csEsc(r.harrison_sku)}" onclick="csRowClick(event,this)" title="Open stock history for ${csEsc(r.harrison_sku)}"`
-  : '';
+  : '');
 function csRowClick(e, tr) {
   if (e.target.closest('td.cs-name, input, a, button, label')) return;
   go('csdetail', { hsku: tr.dataset.h });
@@ -3378,41 +3399,90 @@ async function ccsGo() {
   if (start > end) { [start, end] = [end, start]; $('ccs-start').value = start; $('ccs-end').value = end; }
   ccsApplied = { start, end };
   ccsMarkPreset();
-  await ccsLoadHist(false);
-  csRender();
+  ccsLoadProgressive();
 }
-// Checks for every code from 3 days before Start (so Day 1 can show a restock) to the day after End.
-async function ccsLoadHist(force) {
-  if (!ccsApplied || !CS_SUPPORTED[csCompId()]) return;
-  const key = ccsApplied.start + '|' + ccsApplied.end;
-  if (!force && ccsHist && ccsHistFor === key) return;
-  ccsHistLoading = true;
-  $('ccs-status').textContent = 'Loading stock history…';
-  try {
-    const from = csdAddDays(ccsApplied.start, -3) + 'T00:00:00Z';
-    const to = csdAddDays(ccsApplied.end, 2) + 'T00:00:00Z';
-    const by = {};
+// Checks for each code from 3 days before Start (so Day 1 can show a restock) to the day after End.
+// Loads the codes on the page being looked at FIRST and shows them, then carries on through the
+// rest (next pages, then the other tab) 100 codes at a time, updating those rows in place so the
+// current page and any sort stay as they are.
+const ccsKey = r => r.harrison_sku || r.competitor_url;
+async function ccsFetchHist(keys, from, to) {
+  const codes = keys.filter(k => !/^https?:/.test(k)), urls = keys.filter(k => /^https?:/.test(k));
+  const out = [];
+  for (const [col, vals] of [['harrison_sku', codes], ['competitor_url', urls]]) {
+    if (!vals.length) continue;
     for (let i = 0; ; i += 1000) {
       const { data, error } = await sb.from('harrison_stock')
         .select('run_id,scraped_at,competitor_url,harrison_sku,price_ex_vat,stock_level,stock_status,is_test')
-        .gte('scraped_at', from).lt('scraped_at', to).neq('stock_status', 'error')
+        .in(col, vals).gte('scraped_at', from).lt('scraped_at', to).neq('stock_status', 'error')
         .order('scraped_at', { ascending: true }).order('id', { ascending: true }).range(i, i + 999);
       if (error) throw error;
-      (data || []).forEach(r => { const k = r.harrison_sku || r.competitor_url; (by[k] = by[k] || []).push(r); });
+      out.push(...(data || []));
       if (!data || data.length < 1000) break;
     }
-    ccsHist = {};
-    Object.keys(by).forEach(k => { ccsHist[k] = csdChecks(by[k]); });
-    ccsHistFor = key;
-    $('ccs-status').textContent = '';
+  }
+  return out;
+}
+async function ccsLoadProgressive() {
+  if (!ccsApplied || !CS_SUPPORTED[csCompId()]) { csRender(); return; }
+  const tok = ++ccsToken;
+  const key = ccsApplied.start + '|' + ccsApplied.end;
+  const byKey = {};
+  csRows.forEach(r => { byKey[ccsKey(r)] = r; });
+  ccsHist = {};
+  ccsHistFor = key;
+  ccsPending = new Set(Object.keys(byKey));
+  ccsHistLoading = true;
+  csRender();                                                  // table straight away, "…" in the date columns
+
+  // Order: rows on the page being looked at, then the rest of this tab in screen order, then the other tab
+  const domRows = csDataRows();
+  const shown = domRows.filter(tr => tr.style.display !== 'none').map(tr => tr.dataset.k);
+  const rest = domRows.map(tr => tr.dataset.k).filter(k => !shown.includes(k));
+  const others = Object.keys(byKey).filter(k => !shown.includes(k) && !rest.includes(k));
+  const order = [...shown, ...rest, ...others].filter(Boolean);
+  const chunks = [];
+  const first = shown.length && shown.length <= 100 ? shown.length : 100;
+  chunks.push(order.slice(0, first));
+  for (let i = first; i < order.length; i += 100) chunks.push(order.slice(i, i + 100));
+
+  const from = csdAddDays(ccsApplied.start, -3) + 'T00:00:00Z';
+  const to = csdAddDays(ccsApplied.end, 2) + 'T00:00:00Z';
+  const total = order.length;
+  let done = 0;
+  $('ccs-status').textContent = `Loading stock history… 0 of ${total.toLocaleString('en-GB')} products`;
+  try {
+    for (const chunk of chunks) {
+      if (!chunk.length) continue;
+      const data = await ccsFetchHist(chunk, from, to);
+      if (tok !== ccsToken) return;                            // a newer load has started
+      const by = {};
+      data.forEach(r => { const k = ccsKey(r); (by[k] = by[k] || []).push(r); });
+      chunk.forEach(k => { ccsHist[k] = csdChecks(by[k] || []); ccsPending.delete(k); });
+      done += chunk.length;
+      chunk.forEach(k => {                                     // refresh just these rows, in place
+        const tr = document.querySelector(`#cs-table tr[data-k="${CSS.escape(k)}"]`);
+        if (!tr || !byKey[k]) return;
+        const t = document.createElement('tbody');
+        t.innerHTML = csRowHtml(byKey[k]);
+        const nt = t.firstElementChild;
+        if (!nt) return;
+        nt.style.display = tr.style.display;
+        tr.replaceWith(nt);
+      });
+      topScrollSync('cs-table', 'cs-scroll-top');
+      $('ccs-status').textContent = done < total ? `Loading stock history… ${done.toLocaleString('en-GB')} of ${total.toLocaleString('en-GB')} products` : '';
+    }
+    csSelUpdate();
   } catch (e) {
-    $('ccs-status').innerHTML = `<span style="color:var(--red)">Could not load stock history: ${csEsc(e.message)}</span>`;
+    if (tok === ccsToken) $('ccs-status').innerHTML = `<span style="color:var(--red)">Could not load stock history: ${csEsc(e.message)}</span>`;
   } finally {
-    ccsHistLoading = false;
+    if (tok === ccsToken) ccsHistLoading = false;
   }
 }
 function ccsPeriod(r) {
   if (!ccsApplied || !ccsHist) return null;
+  if (ccsPending.has(ccsKey(r))) return 'pending';
   return csdPeriodFor(ccsHist[r.harrison_sku || r.competitor_url] || [], ccsApplied.start, ccsApplied.end,
     r.price_ex_vat === null || r.price_ex_vat === undefined ? null : Number(r.price_ex_vat));
 }
@@ -3425,6 +3495,12 @@ function ccsDays() {
 // The date and figure cells for one row (HTML), and the same as plain values for the CSV
 function ccsCells(r, p) {
   const two = ccsMode === 'all';
+  if (p === 'pending') {
+    const n = two ? ccsDays().length : 2;
+    const dots = '<span style="color:var(--t3)" title="Loading…">…</span>';
+    return { lvl: Array.from({ length: n }, () => `<td${two ? ' style="text-align:center"' : ''}>${dots}</td>`).join(''),
+             change: dots, sold: dots, value: dots, restock: dots, daily: dots, dailyValue: dots, csv: null };
+  }
   const cells = !p ? [] : two ? p.cells : [p.startRow, p.endRow];
   const rises = !p ? [] : two ? p.rises : [0, 0];
   const change = p && p.startRow && p.endRow ? csdLvl(p.endRow) - csdLvl(p.startRow) : null;
@@ -3463,8 +3539,9 @@ function csApplyPage() {
   const pages = Math.max(1, Math.ceil(rows.length / lim));
   csPage = Math.min(Math.max(1, csPage), pages);
   rows.forEach((tr, i) => { tr.style.display = (i >= (csPage - 1) * lim && i < csPage * lim) ? '' : 'none'; });
-  const pg = $('cs-pagination');
-  if (pg) pg.innerHTML = rows.length ? pagerHtml(rows.length, csPage, csLimit, 'csSetSize', 'csGoPage', 'products') : '';
+  const html = rows.length ? pagerHtml(rows.length, csPage, csLimit, 'csSetSize', 'csGoPage', 'products') : '';
+  ['cs-pagination', 'cs-pagination-top'].forEach(id => { if ($(id)) $(id).innerHTML = html; });
+  topScrollSync('cs-table', 'cs-scroll-top');
   csSelUpdate();
 }
 document.addEventListener('tablesorted', e => { if (e.target.closest && e.target.closest('#cs-table')) { csPage = 1; csApplyPage(); } });
@@ -3501,6 +3578,21 @@ function csViewDetail() {
   go('csmulti', { hskus: [...csSel] });
 }
 
+// One dashboard row (the In stock or Out of stock layout, by the current tab)
+function csRowHtml(r) {
+  const x = ccsCells(r, ccsPeriod(r));
+  if (csView === 'oos') {
+    return `<tr${csRowAttrs(r)}><td>${csBox(r)}</td><td>${csTheirCode(r)}</td><td>${csOurSku(r)}</td><td class="cs-name">${csName(r)}</td><td>${csMoney(r.price_ex_vat)}</td><td>${csOosSince(r)}</td>
+      ${x.lvl}<td>${x.change}</td><td>${x.sold}</td><td>${x.value}</td><td>${x.restock}</td><td>${csDue(r)}</td></tr>`;
+  }
+  const c = csCompare(r);
+  return `<tr${csRowAttrs(r)}><td>${csBox(r)}</td><td>${csTheirCode(r)}</td><td>${csOurSku(r)}</td><td class="cs-name">${csName(r)}</td><td>${csMoney(r.price_ex_vat)}</td>
+      <td>${c.ours === null ? '—' : csMoney(c.ours)}</td>
+      <td>${csDiffCell(c)}</td>
+      <td>${csLevel(r.stock_level)}</td>
+      ${x.lvl}<td>${x.change}</td><td>${x.sold}</td><td>${x.value}</td><td>${x.restock}</td><td>${x.daily}</td><td>${x.dailyValue}</td><td>${csDue(r)}</td></tr>`;
+}
+
 function csRender() {
   $('cs-tog-in').classList.toggle('active', csView === 'in');
   $('cs-tog-oos').classList.toggle('active', csView === 'oos');
@@ -3526,22 +3618,8 @@ function csRender() {
     if (!rows.length) {
       body = emptyRow(!csRows.length ? 'No stock data yet — press <strong>Run stock check</strong>.'
         : csView === 'oos' ? 'No out-of-stock items.' : 'No in-stock items.');
-    } else if (csView === 'oos') {
-      body = rows.map(r => {
-        const x = ccsCells(r, ccsPeriod(r));
-        return `<tr${csRowAttrs(r)}><td>${csBox(r)}</td><td>${csTheirCode(r)}</td><td>${csOurSku(r)}</td><td class="cs-name">${csName(r)}</td><td>${csMoney(r.price_ex_vat)}</td><td>${csOosSince(r)}</td>
-          ${x.lvl}<td>${x.change}</td><td>${x.sold}</td><td>${x.value}</td><td>${x.restock}</td><td>${csDue(r)}</td></tr>`;
-      }).join('');
     } else {
-      body = rows.map(r => {
-        const c = csCompare(r);
-        const x = ccsCells(r, ccsPeriod(r));
-        return `<tr${csRowAttrs(r)}><td>${csBox(r)}</td><td>${csTheirCode(r)}</td><td>${csOurSku(r)}</td><td class="cs-name">${csName(r)}</td><td>${csMoney(r.price_ex_vat)}</td>
-          <td>${c.ours === null ? '—' : csMoney(c.ours)}</td>
-          <td>${csDiffCell(c)}</td>
-          <td>${csLevel(r.stock_level)}</td>
-          ${x.lvl}<td>${x.change}</td><td>${x.sold}</td><td>${x.value}</td><td>${x.restock}</td><td>${x.daily}</td><td>${x.dailyValue}</td><td>${csDue(r)}</td></tr>`;
-      }).join('');
+      body = rows.map(csRowHtml).join('');
     }
   }
   const rs = two ? ' rowspan="2" style="vertical-align:bottom"' : '';
@@ -3602,6 +3680,10 @@ function csStopPoll() {
 function csExport() {
   const rows = CS_SUPPORTED[csCompId()] ? csFiltered() : [];
   if (!rows.length) return alert('Nothing to export.');
+  if (ccsPending.size) {
+    $('ccs-status').innerHTML = `<span style="color:#b7791f;font-weight:600">Still loading stock history (${ccsPending.size.toLocaleString('en-GB')} products to go) — export once it finishes.</span>`;
+    return;
+  }
   const q = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
   const two = ccsMode === 'all';
   const lvlHead = !ccsApplied ? [] : two ? ccsDays().map((d, i) => `Day ${i + 1} (${d})`) : [`Start (${ccsApplied.start})`, `End (${ccsApplied.end})`];
