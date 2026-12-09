@@ -1857,18 +1857,22 @@ async function loadSkuDetail(opts) {
         </div>
       </div>`;
 
-const [{ data: snaps }, { data: allComps }] = await Promise.all([
+const [{ data: snaps }, { data: allComps }, { data: skuMatches }] = await Promise.all([
       sb.from('latest_snapshots').select('*,skus(unit_qty)').eq('sku_id', currentSkuId).order('diff_pct_normalised', {ascending:true, nullsFirst:false}),
       sb.from('competitors').select('id,name,domain,vat_status').eq('active', true).order('name'),
+      sb.from('competitor_matches').select('competitor_id,match_status,competitor_url,notes,match_source,human_reviewed').eq('sku_id', currentSkuId),
     ]);
 
     const snapMap = {};
     (snaps || []).forEach(s => { snapMap[s.competitor_id] = s; });
+    const matchMap = {};
+    (skuMatches || []).forEach(m => { matchMap[m.competitor_id] = m; });
 
     const rows = (allComps || []).map(c => {
       const snap = snapMap[c.id];
+      const m    = matchMap[c.id] || null;
       return snap
-        ? { ...snap, _hasMatch: true }
+        ? { ...snap, _hasMatch: true, _match: m, competitor_url: snap.competitor_url || m?.competitor_url || null }
         : {
             sku_id: currentSkuId,
             competitor_id: c.id,
@@ -1883,6 +1887,8 @@ const [{ data: snaps }, { data: allComps }] = await Promise.all([
             scraped_at: null,
             confidence: null,
             _hasMatch: false,
+            _match: m,
+            competitor_url: m && !['rejected','unavailable'].includes(m.match_status) ? m.competitor_url : null,
           };
     });
 
@@ -2629,8 +2635,21 @@ function renderSkuCompRows(rows) {
     const barC  = {r:'var(--red)',a:'var(--amb)',m:'var(--amb)',g:'var(--grn)',p:'var(--t3)'}[tier];
     const rowId = `${r.sku_id}-${r.competitor_id}`;
     const hasUrl = !!r.competitor_url;
+    const q      = matchQuery(r._match);
+    const queued = r._match?.match_status === 'amended';
     return `<tr class="${rowClass(diff)}" id="skurow-${rowId}">
-      <td style="font-weight:500">${r.competitor_name||'—'}<div style="font-size:10px;color:var(--t2)">${r.competitor_domain||''}</div></td>
+      <td style="font-weight:500">${r.competitor_name||'—'}<div style="font-size:10px;color:var(--t2)">${r.competitor_domain||''}</div>
+        ${queued ? `<div style="margin-top:4px"><span style="background:var(--bb);color:var(--blu);border-radius:4px;padding:1px 6px;font-size:10px;font-weight:600"><i class="ti ti-clock" style="font-size:11px"></i> Rescrape queued</span></div>` : ''}
+        ${q ? `<div style="margin-top:6px;max-width:320px;white-space:normal;background:var(--ab);border:1px solid var(--abd);border-radius:var(--r);padding:6px 8px;font-weight:400">
+            <div style="font-size:11px;font-weight:700;color:var(--amb);margin-bottom:3px"><i class="ti ti-help-circle" style="font-size:12px"></i> Query this</div>
+            <div style="font-size:11px;color:var(--text);line-height:1.35">${escHtml(q.text)}</div>
+            <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">
+              ${q.url ? `<button class="btn sm prim" style="font-size:10px;padding:3px 7px" onclick="useSuggestedUrl('${rowId}','${r.sku_id}',${r.competitor_id},'${q.url.replace(/'/g,"\\'")}',this)"><i class="ti ti-check"></i> Use this variant</button>
+              <a class="btn sm ghost" style="font-size:10px;padding:3px 7px" href="${q.url}" target="_blank" rel="noopener"><i class="ti ti-external-link"></i> View</a>` : ''}
+              <button class="btn sm ghost" style="font-size:10px;padding:3px 7px" onclick="editMatchUrl('${rowId}','${r.sku_id}',${r.competitor_id},'${(r._match?.competitor_url||'').replace(/'/g,"\\'")}',this)"><i class="ti ti-pencil"></i> Edit URL</button>
+            </div>
+          </div>` : ''}
+      </td>
       <td style="font-weight:500">${ex
         ? (r.competitor_url
             ? `<a href="${r.competitor_url}" target="_blank" rel="noopener" style="color:var(--text);text-decoration:underline;text-decoration-color:rgba(0,0,0,.2);text-underline-offset:2px" onclick="event.stopPropagation()">${fmtPrice(ex)} <i class="ti ti-external-link" style="font-size:10px;color:var(--t3)"></i></a>`
@@ -2643,7 +2662,7 @@ function renderSkuCompRows(rows) {
       <td>${confWidget(r.confidence)}</td>
       <td style="font-size:10px;color:var(--t3)">${ts(r.scraped_at)}</td>
       <td>
-        <button class="btn sm ghost" onclick="editMatchUrl('${rowId}','${r.sku_id}',${r.competitor_id},'${(r.competitor_url||'').replace(/'/g,"\\'")}',this)"
+        <button class="btn sm ghost" onclick="editMatchUrl('${rowId}','${r.sku_id}',${r.competitor_id},'${((r._match?.competitor_url)||r.competitor_url||'').replace(/'/g,"\\'")}',this)"
           style="font-size:10px;color:${hasUrl?'var(--grn)':'var(--t3)'}" title="${hasUrl?'Edit matching URL':'Add matching URL'}">
           <i class="ti ${hasUrl?'ti-link':'ti-link-plus'}" style="font-size:13px"></i>
           ${hasUrl?'Edit URL':'Add URL'}
@@ -2705,35 +2724,89 @@ async function saveMatchUrl(rowId, skuId, competitorId, btn) {
   if (msgEl) msgEl.style.display = 'none';
 
   try {
-    const { error } = await sb.from('competitor_matches').upsert({
-      sku_id:          skuId,
-      competitor_id:   competitorId,
-      competitor_url:  url,
-      match_status:    'matched',
-      match_source:    'human',
-      human_reviewed:  true,
-      reviewed_at:     new Date().toISOString(),
-      updated_at:      new Date().toISOString(),
-    }, { onConflict: 'sku_id,competitor_id' });
-
-    if (error) throw new Error(error.message);
-
-    if (msgEl) { msgEl.textContent = '✓ Saved — triggering scrape…'; msgEl.style.color = 'var(--grn)'; msgEl.style.display = ''; }
-
-    try {
-      await authFetch('/lookup', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ sku_id: skuId, competitor_id: competitorId }) });
-    } catch(e) { /* best-effort */ }
-
+    await saveMatchUrlAndRescrape(skuId, competitorId, url);
+    if (msgEl) { msgEl.textContent = '✓ Saved — rescrape started; the new price appears when the run finishes'; msgEl.style.color = 'var(--grn)'; msgEl.style.display = ''; }
     setTimeout(async () => {
       cancelEditUrl(rowId);
       await loadSkuDetail({ skuId, fromPanel: drawerFromPanel });
-    }, 3000);
+    }, 2500);
 
   } catch (e) {
     btn.disabled = false;
     btn.innerHTML = orig;
     if (msgEl) { msgEl.textContent = 'Save failed: ' + e.message; msgEl.style.color = 'var(--red)'; msgEl.style.display = ''; }
   }
+}
+
+// Saves a person's URL for a match: their choice (manual_correction), queued
+// for rescrape ('amended'), Query / not-on-page notes cleared; then starts the
+// rescrape run (same as Match Manager → Send all for rescrape).
+async function saveMatchUrlAndRescrape(skuId, competitorId, url) {
+  const { data: cur } = await sb.from('competitor_matches').select('notes')
+    .eq('sku_id', skuId).eq('competitor_id', competitorId).maybeSingle();
+  const notes = stripMatchNotes(cur?.notes, ['Query this', 'SKU not on this page']);
+  const now = new Date().toISOString();
+  const { error } = await sb.from('competitor_matches').upsert({
+    sku_id:          skuId,
+    competitor_id:   competitorId,
+    competitor_url:  url,
+    match_status:    'amended',
+    match_source:    'manual_correction',
+    human_reviewed:  true,
+    awaiting_scrape: true,
+    reviewed_at:     now,
+    updated_at:      now,
+    notes,
+  }, { onConflict: 'sku_id,competitor_id' });
+  if (error) throw new Error(error.message);
+  try {
+    const token = await getToken();
+    await fetch(`${SUPABASE_URL}/functions/v1/smart-function`, {
+      method: 'POST',
+      headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
+    });
+  } catch (e) { /* stays queued for the next rescrape / scheduled run */ }
+}
+
+async function useSuggestedUrl(rowId, skuId, competitorId, url, btn) {
+  const orig = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerHTML = '<i class="ti ti-loader"></i> Saving…';
+  try {
+    await saveMatchUrlAndRescrape(skuId, competitorId, url);
+    btn.innerHTML = '<i class="ti ti-check"></i> Saved — rescraping';
+    setTimeout(() => loadSkuDetail({ skuId, fromPanel: drawerFromPanel }), 2000);
+  } catch (e) {
+    btn.disabled = false;
+    btn.innerHTML = orig;
+    alert('Save failed: ' + e.message);
+  }
+}
+
+function escHtml(v) {
+  return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+// "[YYYY-MM-DD] Query this: … https://…" note written by the scraper
+function matchQuery(m) {
+  const n = m?.notes || '';
+  const i = n.lastIndexOf('Query this:');
+  if (i < 0) return null;
+  let text = n.slice(i + 'Query this:'.length);
+  const next = text.search(/\s*\[\d{4}-\d{2}-\d{2}\]/);
+  if (next >= 0) text = text.slice(0, next);
+  text = text.trim();
+  const urls = text.match(/https?:\/\/\S+/g);
+  const url = urls ? urls[urls.length - 1] : null;
+  return { text: url ? text.replace(url, '').trim() : text, url };
+}
+
+function stripMatchNotes(notes, markers) {
+  if (!notes) return notes || null;
+  const alt = markers.map(m => m.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+  const re = new RegExp(`\\s*\\[\\d{4}-\\d{2}-\\d{2}\\]\\s*(?:${alt})[\\s\\S]*?(?=\\s*\\[\\d{4}-\\d{2}-\\d{2}\\]|$)`, 'g');
+  const out = notes.replace(re, '').trim();
+  return out || null;
 }
 
 let skusLoaded = false;

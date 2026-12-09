@@ -38,10 +38,17 @@ DisplayWizard special handling:
   - Persists the canonical variant URL back to competitor_matches (Case A fast path)
 
 Visual Displays special handling:
-  - Shopify; price comes from the variant whose SKU == our sku_id (/products/<handle>.js)
-  - Never falls back to the page price (that read £2.99 off 404 pages)
-  - Product removed (page AND .js return 404) → match archived as 'unavailable'
-    with a dated note; no snapshot written
+  - The whole catalogue is read ONCE per run from /products.json (~10 requests,
+    paced, HTTP 429 retried then given up) — no per-SKU page loads, which is
+    what got us rate-limited. If the catalogue can't be read, Visual Displays
+    rows are skipped this run (error, no price) — never a guessed price.
+  - Price = the variant whose SKU == our sku_id, wherever it is listed.
+  - Stored URL points at a different variant/page than our SKU's variant:
+      auto-matched  → URL corrected to our SKU's ?variant= URL
+      user-matched  → URL kept; note "Query this" with the correct variant,
+                      shown on the SKU page with "Use this variant" / "Edit URL"
+  - Product page no longer in a complete catalogue → match archived as
+    'unavailable' with a dated note; no snapshot written
   - Each run re-checks archived Visual Displays matches; one that is back moves
     to 'review' in Match Manager with the note "Back in Visual Displays catalogue"
 
@@ -122,6 +129,10 @@ from visual_displays import (
     NOTE_ARCHIVED,
     NOTE_BACK,
     NOTE_NOT_ON_PAGE,
+    NOTE_QUERY,
+    VDCatalogue,
+    fetch_vd_catalogue,
+    handle_from_url as vd_handle_from_url,
     add_vd_note,
     strip_vd_notes,
     vd_get,
@@ -504,6 +515,63 @@ async def _extract_snap_frames_warehouse_price(page: Page) -> Optional[float]:
         return None
 
 
+# ── Visual Displays catalogue (loaded once per run) ───────────────────────────
+# loaded=False → not used this run (no VD items); catalogue=None after loading
+# → Visual Displays could not be read (rate-limited) and its rows are skipped.
+VD_STATE = {"loaded": False, "catalogue": None}
+
+
+def _vd_from_catalogue(result: dict, url: str, sku: dict, fetch_image: bool) -> dict:
+    """Price a Visual Displays match from the run's catalogue — no network."""
+    cat: Optional[VDCatalogue] = VD_STATE["catalogue"]
+    if cat is None:
+        result["availability"] = "error"
+        result["error"] = "Visual Displays rate-limited (HTTP 429) — not scraped this run"
+        return result
+
+    sku_id = sku.get("sku_id") or ""
+    v = cat.variant_for_sku(sku_id, url)
+    if v is None:
+        if cat.complete and "/products/" in (url or "") and not cat.has_handle(url):
+            result["availability"] = "unavailable"
+            result["error"]        = "Visual Displays product removed (not in their catalogue)"
+            result["_vd_gone"]     = True
+            return result
+        only = cat.variant_in_url(url)
+        if only is not None and not only.multi:
+            v = only            # single-variant product: the page is the product
+        else:
+            result["availability"] = "error"
+            result["error"] = f"No Visual Displays variant with SKU {sku_id}"
+            log.info(f"  VD: SKU {sku_id} not in Visual Displays catalogue — no price ({url})")
+            return result
+
+    result["price"]           = v.price
+    result["vat"]             = "ex"
+    result["availability"]    = "in_stock" if v.available else "out_of_stock"
+    result["title"]           = v.label
+    result["_vd_variant_url"] = v.url
+    if fetch_image:
+        imgs = (cat.products.get(v.handle) or {}).get("images") or []
+        if imgs and imgs[0].get("src"):
+            result["og_image"] = imgs[0]["src"]
+
+    # Does the stored URL point at a DIFFERENT product than our SKU's variant?
+    # (A bare URL on the same page is not a disagreement — just made exact.)
+    stored = cat.variant_in_url(url)
+    same_page_bare = stored is None and vd_handle_from_url(url) == v.handle
+    if not same_page_bare and (stored is None or stored.variant_id != v.variant_id):
+        if stored is not None:
+            was = f"'{stored.label}'" + (f" (their SKU {stored.sku})" if stored.sku else "")
+        else:
+            was = f"page /products/{vd_handle_from_url(url)}"
+        result["_vd_query"] = (
+            f"matched URL is {was}; our SKU {sku_id} is '{v.label}' £{v.price:.2f} {v.url}"
+        )
+    log.info(f"  VD: {sku_id} → '{v.label}' £{v.price} ({'in stock' if v.available else 'OOS'})")
+    return result
+
+
 # ── Page scraper ───────────────────────────────────────────────────────────────
 
 async def scrape_product_page(
@@ -526,7 +594,12 @@ async def scrape_product_page(
         "_dw_variant_url": None,
         "_vd_variant_url": None,
         "_vd_gone": False,
+        "_vd_query": None,
     }
+
+    # Visual Displays: priced from the run's catalogue, never from the page
+    if VISUAL_DISPLAYS_DOMAIN in competitor_domain and sku and VD_STATE["loaded"]:
+        return _vd_from_catalogue(result, url, sku, fetch_image)
 
     if is_category_url(url):
         result["error"]        = "Category page — no single product price"
@@ -933,6 +1006,7 @@ async def scrape_match(
         "_dw_variant_url":     None,
         "_vd_variant_url":     None,
         "_vd_gone":            False,
+        "_vd_query":           None,
     }
 
     ctx = await new_stealth_context(browser)
@@ -958,6 +1032,10 @@ async def scrape_match(
         snapshot["_dw_variant_url"]       = result.get("_dw_variant_url")
         snapshot["_vd_variant_url"]       = result.get("_vd_variant_url")
         snapshot["_vd_gone"]              = bool(result.get("_vd_gone"))
+        snapshot["_vd_query"]             = result.get("_vd_query")
+        if result.get("_vd_variant_url"):
+            # The price is our SKU's variant — record (and link to) that URL
+            snapshot["competitor_url"] = result["_vd_variant_url"]
         same_pack = bool(result.get("_same_pack"))
 
         if price:
@@ -1028,11 +1106,12 @@ async def scrape_match(
 
 def recheck_vd_unavailable(sb: Client, comps: dict, specific_skus: list, specific_comp_ids: list) -> dict:
     """
-    Archived ('unavailable') Visual Displays matches: if the product is back
-    (/products/<handle>.js answers 200), move the match to 'review' in Match
-    Manager with the note "Back in Visual Displays catalogue". If our SKU is
-    back but not among the page's variants, it still goes to review, also
-    noted "SKU not on this page". Still 404 → left archived.
+    Archived ('unavailable') Visual Displays matches: if the product is back in
+    the Visual Displays catalogue, move the match to 'review' in Match Manager
+    with the note "Back in Visual Displays catalogue" (and, if our SKU is not
+    one of the returned page's variants, "SKU not on this page").
+    Uses the run's catalogue (one read per run); if it could not be read, the
+    recheck is skipped this run.
     """
     stats = {"checked": 0, "back": 0, "still_gone": 0, "errors": 0}
     vd_ids = [cid for cid, c in comps.items() if VISUAL_DISPLAYS_DOMAIN in (c.get("domain") or "")]
@@ -1053,61 +1132,43 @@ def recheck_vd_unavailable(sb: Client, comps: dict, specific_skus: list, specifi
     rows = q.execute().data or []
     if not rows:
         return stats
-    log.info(f"Re-checking {len(rows)} archived Visual Displays matches")
 
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-        ),
-        "Accept": "application/json,text/javascript,*/*;q=0.8",
-    }
-    product_cache: dict = {}
-    with httpx.Client(follow_redirects=True, timeout=20, headers=headers) as client:
-        for row in rows:
-            stats["checked"] += 1
-            js = vd_js_url(row["competitor_url"])
-            try:
-                if js not in product_cache:
-                    r = vd_get(client, js)   # paced, retries HTTP 429
-                    product_cache[js] = (r.status_code, r.json() if r.status_code == 200 else None)
-                status, product = product_cache[js]
-            except Exception as e:
-                stats["errors"] += 1
-                log.warning(f"  VD recheck failed for {row['sku_id']}: {e}")
-                continue
+    if not VD_STATE["loaded"]:
+        with httpx.Client(follow_redirects=True) as c:
+            VD_STATE["catalogue"] = fetch_vd_catalogue(c)
+        VD_STATE["loaded"] = True
+    cat = VD_STATE["catalogue"]
+    if cat is None or not cat.complete:
+        log.warning("VD archived re-check skipped — Visual Displays catalogue not available this run")
+        stats["errors"] = len(rows)
+        return stats
 
-            if status == 404:
-                stats["still_gone"] += 1
-                continue
-            if status != 200 or not product:
-                stats["errors"] += 1
-                log.warning(f"  VD recheck {row['sku_id']}: HTTP {status} — left archived")
-                continue
+    log.info(f"Re-checking {len(rows)} archived Visual Displays matches against the catalogue")
+    for row in rows:
+        stats["checked"] += 1
+        v = cat.variant_for_sku(row["sku_id"], row["competitor_url"])
+        if v is None and not cat.has_handle(row["competitor_url"]):
+            stats["still_gone"] += 1
+            continue
 
-            notes = strip_vd_notes(row.get("notes"), NOTE_ARCHIVED)
-            now   = datetime.now(timezone.utc).isoformat()
-            updates = {
-                "match_status":   "review",
-                "human_reviewed": False,
-                "updated_at":     now,
-            }
-            vd = match_vd_variant(product, row["sku_id"], row["competitor_url"])
-            if vd:
-                updates["competitor_url"]      = vd.url
-                updates["indicative_price"]    = vd.price
-                updates["indicative_price_at"] = now
-                notes = strip_vd_notes(notes, NOTE_NOT_ON_PAGE)
-            else:
-                notes = add_vd_note(notes, NOTE_NOT_ON_PAGE, row["competitor_url"].split("?")[0])
-            updates["notes"] = add_vd_note(notes, NOTE_BACK, "check and confirm")
-            try:
-                sb.table("competitor_matches").update(updates).eq("id", row["id"]).execute()
-                stats["back"] += 1
-                log.info(f"  ↺ {row['sku_id']} back in Visual Displays catalogue → review")
-            except Exception as e:
-                stats["errors"] += 1
-                log.error(f"  VD recheck DB update failed for {row['sku_id']}: {e}")
+        notes = strip_vd_notes(row.get("notes"), NOTE_ARCHIVED)
+        now   = datetime.now(timezone.utc).isoformat()
+        updates = {"match_status": "review", "human_reviewed": False, "updated_at": now}
+        if v is not None:
+            updates["competitor_url"]      = v.url
+            updates["indicative_price"]    = v.price
+            updates["indicative_price_at"] = now
+            notes = strip_vd_notes(notes, NOTE_NOT_ON_PAGE)
+        else:
+            notes = add_vd_note(notes, NOTE_NOT_ON_PAGE, row["competitor_url"].split("?")[0])
+        updates["notes"] = add_vd_note(notes, NOTE_BACK, "check and confirm")
+        try:
+            sb.table("competitor_matches").update(updates).eq("id", row["id"]).execute()
+            stats["back"] += 1
+            log.info(f"  ↺ {row['sku_id']} back in Visual Displays catalogue → review")
+        except Exception as e:
+            stats["errors"] += 1
+            log.error(f"  VD recheck DB update failed for {row['sku_id']}: {e}")
 
     log.info(
         f"VD archived re-check: checked={stats['checked']} back={stats['back']} "
@@ -1135,7 +1196,7 @@ async def run_scraper(trigger: str = "scheduled"):
         .select(
             "sku_id, competitor_id, competitor_url, competitor_title, "
             "confidence, match_status, updated_at, competitor_image_url, "
-            "previous_url, awaiting_scrape, notes"
+            "previous_url, awaiting_scrape, notes, match_source, human_reviewed"
         )
         .in_("match_status", ["matched", "amended"])
         .not_.is_("competitor_url", "null")
@@ -1187,7 +1248,7 @@ async def run_scraper(trigger: str = "scheduled"):
     log.info(f"  {len(work_items)} work items")
 
     stats = {"attempted": 0, "succeeded": 0, "failed": 0, "oos": 0, "amended_promoted": 0,
-             "vd_archived": 0}
+             "vd_archived": 0, "vd_queried": 0}
     sem   = asyncio.Semaphore(WORKERS)
 
     def archive_vd_match(sku: dict, comp: dict, match: dict):
@@ -1262,14 +1323,26 @@ async def run_scraper(trigger: str = "scheduled"):
                         f"→ {dw_vurl}"
                     )
 
-                # ── Persist canonical Visual Displays variant URL ──────────────
-                vd_vurl = snap.get("_vd_variant_url")
-                if vd_vurl and vd_vurl != url:
-                    match_updates["competitor_url"] = vd_vurl
-                    log.info(
-                        f"  VD: persisting variant URL for {sku['sku_id']} "
-                        f"→ {vd_vurl}"
-                    )
+                # ── Visual Displays: correct URL, or query a user's match ──────
+                vd_vurl  = snap.get("_vd_variant_url")
+                vd_query = snap.get("_vd_query")
+                by_user  = (match.get("match_source") in ("human", "manual_correction")
+                            or bool(match.get("human_reviewed")))
+                if vd_query and by_user:
+                    # A person chose this URL: keep it, price our SKU's variant,
+                    # and flag "Query this" on the SKU page for them to decide.
+                    match_updates["notes"] = add_vd_note(match.get("notes"), NOTE_QUERY, vd_query)
+                    stats["vd_queried"] += 1
+                    log.info(f"  VD: query raised for {sku['sku_id']}: {vd_query}")
+                else:
+                    if vd_vurl and vd_vurl != url:
+                        match_updates["competitor_url"] = vd_vurl
+                        log.info(
+                            f"  VD: persisting variant URL for {sku['sku_id']} "
+                            f"→ {vd_vurl}"
+                        )
+                    if vd_vurl and NOTE_QUERY in (match.get("notes") or ""):
+                        match_updates["notes"] = strip_vd_notes(match.get("notes"), NOTE_QUERY)
 
                 # ── Promote 'amended' → 'matched' once we get any usable result ──
                 if was_amended:
@@ -1302,7 +1375,8 @@ async def run_scraper(trigger: str = "scheduled"):
                 stats["failed"] += 1
                 log.error(f"Unhandled: {sku['sku_id']} × {comp['domain']}: {e}")
             finally:
-                await asyncio.sleep(random.uniform(DELAY_MIN, DELAY_MAX))
+                if not (VD_STATE["loaded"] and VISUAL_DISPLAYS_DOMAIN in (comp.get("domain") or "")):
+                    await asyncio.sleep(random.uniform(DELAY_MIN, DELAY_MAX))
 
     # ── Indicative pass setup (review-status matches) ──────────────────────────
     # Only on full scheduled runs — targeted runs (SKU list / competitor ids)
@@ -1389,6 +1463,15 @@ async def run_scraper(trigger: str = "scheduled"):
             finally:
                 await asyncio.sleep(random.uniform(DELAY_MIN, DELAY_MAX))
 
+    # Visual Displays: read the whole catalogue once (instead of a page per SKU)
+    vd_ids = {cid for cid, c in comps.items() if VISUAL_DISPLAYS_DOMAIN in (c.get("domain") or "")}
+    if any(c["id"] in vd_ids for _, c, _ in work_items) or any(c["id"] in vd_ids for _, c, _ in ind_items):
+        def _load_vd():
+            with httpx.Client(follow_redirects=True) as c:
+                return fetch_vd_catalogue(c)
+        VD_STATE["catalogue"] = await asyncio.to_thread(_load_vd)
+        VD_STATE["loaded"] = True
+
     async with async_playwright() as pw:
         browser = await launch_browser(pw)
         await asyncio.gather(*[process_item(sku, comp, match) for sku, comp, match in work_items])
@@ -1431,7 +1514,8 @@ async def run_scraper(trigger: str = "scheduled"):
         f"Run {run_id} complete — attempted={stats['attempted']} "
         f"succeeded={stats['succeeded']} failed={stats['failed']} "
         f"oos={stats['oos']} amended_promoted={stats['amended_promoted']} "
-        f"vd_archived={stats['vd_archived']} vd_back={vd_recheck['back']} | "
+        f"vd_archived={stats['vd_archived']} vd_queried={stats['vd_queried']} "
+        f"vd_back={vd_recheck['back']} | "
         f"indicative attempted={ind_stats['attempted']} priced={ind_stats['priced']}"
     )
 

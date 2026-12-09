@@ -227,3 +227,177 @@ def all_variant_info(product: dict, page_url: str = "") -> list:
             "url":        variant_url(page_url, v.get("id")) if page_url else "",
         })
     return rows
+
+
+# ── Whole-catalogue feed ──────────────────────────────────────────────────────
+# Visual Displays publish their full catalogue as Shopify /products.json:
+# every product with every variant, its SKU, price (pounds, as a string) and
+# availability, 250 products a page. The whole catalogue is ~10 requests,
+# against 1,000+ when every SKU's page is fetched — which is what got us
+# rate-limited (HTTP 429). Scrape, Discover, the repair job and the archived-
+# items recheck all read Visual Displays from this, fetched once per run.
+
+NOTE_QUERY = "Query this"
+VD_NOTE_MARKERS = VD_NOTE_MARKERS + (NOTE_QUERY,)
+
+VD_BASE_URL          = "https://visualdisplays.co.uk"
+VD_CATALOGUE_GAP_S   = 6.0                 # between catalogue pages
+VD_CATALOGUE_BACKOFF = (30, 90, 180)       # waits on HTTP 429, then give up
+VD_CATALOGUE_MIN_PRODUCTS = 100            # fewer = treat as incomplete, never archive on it
+
+
+@dataclass
+class VDVariant:
+    handle: str
+    product_title: str
+    variant_id: str
+    sku: str            # child code, upper-case
+    title: str
+    price: Optional[float]
+    available: bool
+    multi: bool         # product has more than one variant
+
+    @property
+    def url(self) -> str:
+        return f"{VD_BASE_URL}/products/{self.handle}?variant={self.variant_id}"
+
+    @property
+    def page_url(self) -> str:
+        return f"{VD_BASE_URL}/products/{self.handle}"
+
+    @property
+    def label(self) -> str:
+        return f"{self.product_title} – {self.title}" if self.multi else self.product_title
+
+
+def _price_pounds(v: dict) -> Optional[float]:
+    """products.json gives pounds as a string ('9.08'); .js gives integer pence."""
+    p = v.get("price")
+    if p is None:
+        return None
+    try:
+        if isinstance(p, str) and "." in p:
+            return round(float(p), 2)
+        return round(float(p) / 100, 2)
+    except (TypeError, ValueError):
+        return None
+
+
+class VDCatalogue:
+    def __init__(self, products: list, complete: bool):
+        self.complete = complete and len(products) >= VD_CATALOGUE_MIN_PRODUCTS
+        self.products = {p.get("handle"): p for p in products if p.get("handle")}
+        self.by_sku: dict = {}          # child code -> [VDVariant]
+        self.by_id: dict = {}           # variant id -> VDVariant
+        self.by_handle: dict = {}       # handle -> [VDVariant]
+        for p in products:
+            handle = p.get("handle")
+            vs = p.get("variants") or []
+            for v in vs:
+                if v.get("id") is None:
+                    continue
+                vv = VDVariant(
+                    handle=handle,
+                    product_title=str(p.get("title") or ""),
+                    variant_id=str(v["id"]),
+                    sku=child_code(v.get("sku")),
+                    title=str(v.get("title") or ""),
+                    price=_price_pounds(v),
+                    available=bool(v.get("available", True)),
+                    multi=len(vs) > 1,
+                )
+                self.by_id[vv.variant_id] = vv
+                self.by_handle.setdefault(handle, []).append(vv)
+                if vv.sku:
+                    self.by_sku.setdefault(vv.sku, []).append(vv)
+
+    def __len__(self):
+        return len(self.products)
+
+    def has_handle(self, url_or_handle: str) -> bool:
+        h = handle_from_url(url_or_handle) if "/" in (url_or_handle or "") else url_or_handle
+        return h in self.products
+
+    def variant_for_sku(self, sku_id: str, url: str = "") -> Optional[VDVariant]:
+        """Our SKU's variant. If it is listed on several pages, prefer the matched page."""
+        hits = self.by_sku.get((sku_id or "").strip().upper()) or []
+        if not hits:
+            return None
+        h = handle_from_url(url)
+        return next((v for v in hits if v.handle == h), hits[0])
+
+    def variant_in_url(self, url: str) -> Optional[VDVariant]:
+        """The variant the stored URL points at (?variant=ID, else a single-variant page)."""
+        m = re.search(r"[?&]variant=(\d+)", url or "")
+        if m:
+            return self.by_id.get(m.group(1))
+        vs = self.by_handle.get(handle_from_url(url)) or []
+        return vs[0] if len(vs) == 1 else None
+
+    def body_text(self, handle: str) -> str:
+        html = (self.products.get(handle) or {}).get("body_html") or ""
+        return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html)).strip()
+
+
+def fetch_vd_catalogue(client, user_agent: str = "") -> Optional["VDCatalogue"]:
+    """
+    Read the whole Visual Displays catalogue (sync httpx client).
+    One request at a time, VD_CATALOGUE_GAP_S apart. On HTTP 429 wait
+    (Retry-After or 30/90/180s) and retry; if still blocked, give up and
+    return None — callers then skip Visual Displays this run rather than
+    save wrong prices or retry for hours.
+    """
+    import time
+    headers = {
+        "User-Agent": user_agent or (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"),
+        "Accept": "application/json,text/javascript,*/*;q=0.8",
+        "Accept-Language": "en-GB,en;q=0.9",
+    }
+    products: list = []
+    page = 1
+    while page <= 60:
+        url = f"{VD_BASE_URL}/products.json?limit=250&page={page}"
+        r = None
+        for attempt in range(len(VD_CATALOGUE_BACKOFF) + 1):
+            if page > 1 or attempt > 0:
+                time.sleep(VD_CATALOGUE_GAP_S)
+            try:
+                r = client.get(url, headers=headers, timeout=30, follow_redirects=True)
+            except Exception as e:
+                log.warning(f"VD catalogue page {page}: {e}")
+                r = None
+            if r is not None and r.status_code == 200:
+                break
+            if r is not None and r.status_code == 429 and attempt < len(VD_CATALOGUE_BACKOFF):
+                wait = _retry_after(r, 0)
+                wait = max(wait, VD_CATALOGUE_BACKOFF[attempt])
+                log.info(f"VD catalogue page {page}: HTTP 429 — waiting {wait:.0f}s")
+                time.sleep(wait)
+                continue
+            if r is None and attempt < len(VD_CATALOGUE_BACKOFF):
+                continue
+            break
+        if r is None or r.status_code != 200:
+            log.error(
+                f"VD catalogue: page {page} failed "
+                f"(HTTP {getattr(r, 'status_code', 'no response')}) — Visual Displays skipped this run"
+            )
+            return None
+        try:
+            batch = r.json().get("products") or []
+        except Exception:
+            log.error(f"VD catalogue: page {page} not JSON — Visual Displays skipped this run")
+            return None
+        if not batch:
+            break
+        products.extend(batch)
+        if len(batch) < 250:
+            break
+        page += 1
+    cat = VDCatalogue(products, complete=True)
+    n_var = len(cat.by_id)
+    log.info(f"VD catalogue: {len(cat)} products, {n_var} variants in {page} request(s)"
+             + ("" if cat.complete else " — INCOMPLETE, removals will not be archived"))
+    return cat

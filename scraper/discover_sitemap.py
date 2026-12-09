@@ -41,6 +41,9 @@ VISUAL DISPLAYS (Shopify) — variant-level matching
     3. Variants whose SKU is NOT one of ours go to Claude with the full variant
        list; Claude must name the exact variant_id or nothing is written.
   A bare page URL is never written for a multi-variant Visual Displays product.
+  Visual Displays is read from its whole-catalogue feed (/products.json, ~10
+  paced requests) instead of the sitemap plus a fetch per page, which got us
+  rate-limited (HTTP 429). If the catalogue can't be read, VD is skipped.
 
 ENVIRONMENT VARIABLES
 ─────────────────────
@@ -51,7 +54,10 @@ ENVIRONMENT VARIABLES
   COMPETITOR_IDS        comma-separated IDs to run (required — run one at a time)
   DISCOVER_SKUS         optional comma-separated SKU IDs — only match competitor pages
                         against these SKUs (SKU-list check from the app)
-  DISCOVER_FORCE        'true' to re-run already-matched pairs (default false)
+  DISCOVER_FORCE        'true' to re-run pairs already in review/rejected. Confirmed
+                        ('matched') and rescrape-pending ('amended') matches are
+                        NEVER overwritten, whatever this is set to (on 7 Dec 2026 a
+                        force run replaced 486 confirmed Visual Displays matches).
   MIN_CONFIDENCE        minimum confidence to write a match (default 40)
   MAX_PAGES             max product pages to fetch per competitor (default 2000)
   LOG_LEVEL             DEBUG / INFO (default INFO)
@@ -86,6 +92,7 @@ from visual_displays import (
     strip_vd_notes,
     variant_url as vd_variant_url,
     vd_get,
+    fetch_vd_catalogue,
 )
 from common import (
     is_category_url, USER_AGENTS,
@@ -1230,15 +1237,25 @@ def run_discovery():
             return
 
     # ── Load existing confirmed matches to never overwrite ─────────────────────
-    confirmed = sb.table("competitor_matches").select(
-        "sku_id,competitor_id,match_status"
-    ).execute().data
+    # Paged (PostgREST caps a single read). Confirmed and rescrape-pending
+    # matches are protected even with DISCOVER_FORCE.
+    confirmed, page_from = [], 0
+    while True:
+        batch = sb.table("competitor_matches").select(
+            "sku_id,competitor_id,match_status"
+        ).in_("competitor_id", _competitor_ids).order("id") \
+         .range(page_from, page_from + 999).execute().data or []
+        confirmed.extend(batch)
+        if len(batch) < 1000:
+            break
+        page_from += 1000
     confirmed_pairs = {
         (m["sku_id"], m["competitor_id"])
         for m in confirmed
-        if m["match_status"] == "matched" and not FORCE
+        if m["match_status"] in ("matched", "amended")
     }
-    log.info(f"Confirmed pairs to protect: {len(confirmed_pairs)}")
+    log.info(f"Confirmed pairs to protect: {len(confirmed_pairs)}"
+             + (" (DISCOVER_FORCE on — confirmed matches still protected)" if FORCE else ""))
 
     # Create a discovery run_id so snapshots are grouped in sync_runs-adjacent queries
     import uuid as _uuid
@@ -1295,8 +1312,27 @@ def run_discovery():
 
         with httpx.Client(follow_redirects=True) as client:
 
+            vd_cat = None
+            if is_vd:
+                log.info("Phase 1: Reading the Visual Displays catalogue feed (/products.json)")
+                vd_cat = fetch_vd_catalogue(client, _ua())
+                if vd_cat is None:
+                    log.error("  Visual Displays catalogue not available (rate-limited) — skipped this run")
+                    if discovery_run_db_id:
+                        try:
+                            sb.table("discovery_runs").update({
+                                "status": "failed", "completed_at": datetime.now(timezone.utc).isoformat(),
+                                "notes": "Visual Displays catalogue feed rate-limited (HTTP 429) — skipped",
+                            }).eq("id", discovery_run_db_id).execute()
+                        except Exception:
+                            pass
+                    continue
+                urls = [vv[0].page_url for vv in vd_cat.by_handle.values() if vv]
+
             # Phase 1 — Harvest (sitemap, or category-crawl fallback for sites with no working sitemap.xml)
-            if cfg.get("mode") == "category_crawl":
+            if is_vd:
+                pass
+            elif cfg.get("mode") == "category_crawl":
                 log.info(f"Phase 1: Category-crawling {len(cfg['category_urls'])} listing pages (no sitemap available)")
                 urls = harvest_category_urls(
                     client, cfg["category_urls"], cfg["product_link_pattern"]
@@ -1332,14 +1368,29 @@ def run_discovery():
                         f"filtered={stats['filtered_no_keywords']}"
                     )
 
-                # Phase 2 — Fetch page
-                html = _fetch_html(client, url)
-                stats["pages_fetched"] += 1
-                if not html:
-                    stats["pages_empty"] += 1
-                    continue
-
-                profile = extract_product_profile(html, url)
+                # Phase 2 — Fetch page (Visual Displays: from the catalogue, no fetch)
+                if is_vd:
+                    handle  = url.rsplit("/", 1)[-1]
+                    vvs     = vd_cat.by_handle.get(handle) or []
+                    p_title = vvs[0].product_title if vvs else ""
+                    body    = vd_cat.body_text(handle)[:500]
+                    html    = ""
+                    stats["pages_fetched"] += 1
+                    profile = {
+                        "title":       p_title,
+                        "description": body,
+                        "price":       vvs[0].price if len(vvs) == 1 else None,
+                        "sku_codes":   [v.sku for v in vvs if v.sku][:5],
+                        "profile":     " ".join([p_title, body] + [v.title for v in vvs]),
+                        "url":         url,
+                    }
+                else:
+                    html = _fetch_html(client, url)
+                    stats["pages_fetched"] += 1
+                    if not html:
+                        stats["pages_empty"] += 1
+                        continue
+                    profile = extract_product_profile(html, url)
                 if not profile.get("profile"):
                     stats["pages_empty"] += 1
                     continue
@@ -1352,15 +1403,14 @@ def run_discovery():
                 # ── Visual Displays: variant-level matching ─────────────────────
                 vd_variants = None          # variants offered to Claude (multi-variant page)
                 if is_vd:
-                    vd_product = fetch_vd_product(client, url)
-                    if not vd_product:
+                    vrows = [
+                        {"variant_id": v.variant_id, "sku": v.sku, "title": v.title,
+                         "price": v.price, "url": v.url}
+                        for v in (vd_cat.by_handle.get(url.rsplit("/", 1)[-1]) or [])
+                    ]
+                    if not vrows:
                         stats["pages_empty"] += 1
-                        log.debug(f"  VD: no variant data for {url} — skipped (no bare-URL match)")
                         continue
-                    vrows = vd_variant_rows(vd_product, url)
-                    vd_title = (vd_product.get("title") or comp_title or "").strip()
-                    if vd_title:
-                        comp_title = vd_title
                     leftover = []
                     for v in vrows:
                         if v["sku"] and v["sku"] in sku_by_code:
